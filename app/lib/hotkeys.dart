@@ -65,7 +65,15 @@ class Hotkey {
 
   /// 菜单里显示用：⌘⇧D
   String display() {
-    if (!Platform.isMacOS) return format().replaceAll('-', '+');
+    if (!Platform.isMacOS) {
+      return [
+        if (ctrl) 'Ctrl',
+        if (meta) 'Meta',
+        if (alt) 'Alt',
+        if (shift) 'Shift',
+        key,
+      ].join('+');
+    }
     final symbol = {'Left': '←', 'Right': '→', 'Up': '↑', 'Down': '↓', 'Enter': '↩', 'Backspace': '⌫', 'Tab': '⇥', 'Escape': '⎋'};
     return '${ctrl ? '⌃' : ''}${alt ? '⌥' : ''}${shift ? '⇧' : ''}${meta ? '⌘' : ''}${symbol[key] ?? key}';
   }

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_state.dart';
+import '../hotkeys.dart';
 import '../src/rust/api/terminal.dart';
 import '../theme.dart';
 import 'terminal_painter.dart';
@@ -435,9 +436,11 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
 
     final action = app.actionFor(event);
     if (action != null) {
-      // 绑定了快捷键的组合一律吞掉（例如没有选区时的 ⌘C），否则会落到系统产生提示音
-      app.runAction(action);
-      return KeyEventResult.handled;
+      if (app.runAction(action)) return KeyEventResult.handled;
+      // 没有选区时复制失败：Ctrl+C 继续交给终端发送 ^C，其余组合吞掉免得落到系统产生提示音
+      final hotkey = hotkeyFromEvent(event);
+      final plainCtrlC = action == 'copy' && hotkey != null && hotkey.ctrl && !hotkey.meta && !hotkey.shift && !hotkey.alt;
+      if (!plainCtrlC) return KeyEventResult.handled;
     }
 
     final mods = currentMods();

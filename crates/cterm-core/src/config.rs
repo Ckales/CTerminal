@@ -593,8 +593,23 @@ pub fn default_hotkeys() -> BTreeMap<String, Vec<String>> {
     let cmd = if mac { "⌘" } else { "Ctrl-Shift" };
     let alt = if mac { "⌥" } else { "Alt" };
     let pairs: Vec<(&str, Vec<String>)> = vec![
-        ("copy", vec![format!("{cmd}-C")]),
-        ("paste", vec![format!("{cmd}-V")]),
+        // Windows 上跟随常规习惯用 Ctrl+C / Ctrl+V，Ctrl+Shift 组合保留为备选
+        (
+            "copy",
+            if mac {
+                vec!["⌘-C".into()]
+            } else {
+                vec!["Ctrl-C".into(), "Ctrl-Shift-C".into()]
+            },
+        ),
+        (
+            "paste",
+            if mac {
+                vec!["⌘-V".into()]
+            } else {
+                vec!["Ctrl-V".into(), "Ctrl-Shift-V".into()]
+            },
+        ),
         (
             "clear",
             vec![if mac { "⌘-K".into() } else { String::new() }],
@@ -854,6 +869,27 @@ pub fn migrate(mut value: Value) -> Value {
     value
 }
 
+/// 复制粘贴的旧默认值（Windows 上是 Ctrl+Shift+C/V）升级成常规的 Ctrl+C/V；
+/// 只处理仍原样等于旧默认值的条目，用户改过的不动
+fn upgrade_legacy_edit_hotkeys(config: &mut Config) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    for (action, legacy) in [("copy", "Ctrl-Shift-C"), ("paste", "Ctrl-Shift-V")] {
+        let untouched = matches!(
+            config.hotkeys.get(action),
+            Some(keys) if keys.len() == 1 && keys[0] == legacy
+        );
+        if untouched {
+            let upgraded = default_hotkeys()
+                .get(action)
+                .cloned()
+                .unwrap_or_default();
+            config.hotkeys.insert(action.to_string(), upgraded);
+        }
+    }
+}
+
 /// 解析配置：迁移 → 反序列化 → 补新增的默认快捷键
 pub fn parse(json: &str) -> Result<Config, String> {
     let raw: Value =
@@ -876,6 +912,7 @@ pub fn parse(json: &str) -> Result<Config, String> {
     }
     let mut config: Config = serde_json::from_value(migrated)
         .map_err(|err| trf!("配置文件内容错误：{err}", err = err))?;
+    upgrade_legacy_edit_hotkeys(&mut config);
     validate_ai_settings(&config.ai)?;
     for (action, keys) in default_hotkeys() {
         config.hotkeys.entry(action).or_insert(keys);
@@ -1039,6 +1076,34 @@ mod tests {
             assert!(defaults.contains_key(action), "缺少默认快捷键条目 {action}");
         }
         assert!(defaults["ctrl-c"].is_empty());
+    }
+
+    #[test]
+    fn copy_and_paste_defaults_follow_platform_convention() {
+        let config = Config::default();
+        if cfg!(target_os = "macos") {
+            assert_eq!(config.hotkeys["copy"], ["⌘-C"]);
+            assert_eq!(config.hotkeys["paste"], ["⌘-V"]);
+        } else {
+            assert_eq!(config.hotkeys["copy"], ["Ctrl-C", "Ctrl-Shift-C"]);
+            assert_eq!(config.hotkeys["paste"], ["Ctrl-V", "Ctrl-Shift-V"]);
+        }
+    }
+
+    #[test]
+    fn legacy_edit_hotkeys_upgrade_but_custom_values_stay() {
+        let config = parse(
+            r#"{"version":1,"hotkeys":{"copy":["Ctrl-Shift-C"],"paste":["Ctrl-Shift-V"]}}"#,
+        )
+        .unwrap();
+        let custom = parse(r#"{"version":1,"hotkeys":{"copy":["Ctrl-Alt-C"]}}"#).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(config.hotkeys["copy"], ["Ctrl-Shift-C"]);
+        } else {
+            assert_eq!(config.hotkeys["copy"], ["Ctrl-C", "Ctrl-Shift-C"]);
+            assert_eq!(config.hotkeys["paste"], ["Ctrl-V", "Ctrl-Shift-V"]);
+        }
+        assert_eq!(custom.hotkeys["copy"], ["Ctrl-Alt-C"]);
     }
 
     #[test]
