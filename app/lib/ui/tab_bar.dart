@@ -149,7 +149,9 @@ class _AppTabBarState extends State<AppTabBar> {
         const UpdateButton(height: AppTabBar.height),
         _aiButton(app),
         _settingsButton(app),
-        const SizedBox(width: 4),
+        const _DragArea(
+          child: SizedBox(width: 4 + _ChromeButton.width / 2, height: AppTabBar.height),
+        ),
       ]),
     );
   }
@@ -182,6 +184,8 @@ class _DragArea extends StatelessWidget {
 class _ChromeButton extends StatefulWidget {
   const _ChromeButton({required this.icon, required this.tooltip, required this.onTap});
 
+  static const width = 36.0;
+
   final IconData icon;
   final String tooltip;
   final VoidCallback onTap;
@@ -204,7 +208,7 @@ class _ChromeButtonState extends State<_ChromeButton> {
         child: GestureDetector(
           onTap: widget.onTap,
           child: Container(
-            width: 36,
+            width: _ChromeButton.width,
             height: AppTabBar.height,
             color: _hover ? colors.tabHover : Colors.transparent,
             child: Icon(widget.icon, size: 17, color: _hover ? colors.text : colors.textDim),

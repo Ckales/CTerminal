@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cterminal/app_state.dart';
 import 'package:cterminal/src/rust/api/update.dart';
@@ -96,6 +97,24 @@ void main() {
     await tester.pump();
     expect(app.aiVisible, isTrue);
   });
+
+  testWidgets('拖动设置按钮右侧的空白会启动窗口拖动', (tester) async {
+    await mountBar(tester);
+    final methods = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      WindowControl.channel,
+      (call) async {
+        methods.add(call.method);
+        return null;
+      },
+    );
+    final bar = tester.getRect(find.byType(AppTabBar));
+    final settings = tester.getRect(find.byTooltip('设置'));
+    final start = Offset((bar.right + settings.right) / 2, bar.center.dy);
+    await tester.dragFrom(start, const Offset(-50, 14));
+    await tester.pump(kDoubleTapTimeout);
+    expect(methods, ['startDrag']);
+  }, skip: !Platform.isMacOS);
 
   testWidgets('第2页点加号在末尾新增第11页并激活，保留原有标签', (tester) async {
     final app = await mountBar(tester, count: 10, width: 1000);
@@ -222,7 +241,8 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(480, 200));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(tester.getRect(find.byTooltip('设置')).right, 476);
+    final resizedSettingsRect = tester.getRect(find.byTooltip('设置'));
+    expect(480 - resizedSettingsRect.right, 4 + settingsRect.width / 2);
     final active = tester.getRect(find.byKey(ValueKey(app.activeTab!.key)));
     final viewport = tester.getRect(find.byType(ReorderableListView));
     expect(active.left, greaterThanOrEqualTo(viewport.left));
