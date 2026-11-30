@@ -119,6 +119,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   int _clickCount = 0;
   DateTime _lastClick = DateTime.fromMillisecondsSinceEpoch(0);
   Offset _lastClickPosition = Offset.zero;
+  Offset? _commandClick;
   bool _selecting = false;
   bool _reporting = false;
   int _pressedButton = 3;
@@ -533,6 +534,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
 
   void _onPointerDown(PointerDownEvent event) {
     if (!session.started) return;
+    _commandClick = null;
     _focus.requestFocus();
     final app = AppScope.read(context);
     final cell = _cellAt(event.localPosition);
@@ -562,6 +564,9 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
     _clickCount = now.difference(_lastClick) < const Duration(milliseconds: 400) && near ? _clickCount % 3 + 1 : 1;
     _lastClick = now;
     _lastClickPosition = event.localPosition;
+    if (_clickCount == 1 && event.buttons == kPrimaryMouseButton && mods == 0) {
+      _commandClick = event.localPosition;
+    }
 
     if (mods & _mods.shift != 0 && _clickCount == 1 && termSelectionText(id: session.id) != null) {
       termSelectUpdate(id: session.id, col: cell.col, row: cell.row, rightHalf: cell.right);
@@ -582,6 +587,12 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
       return;
     }
     if (_selecting) {
+      final click = _commandClick;
+      if (click != null) {
+        if (_cellAt(click) == cell && (event.localPosition - click).distance < 4) return;
+        _commandClick = null;
+        _clickCount = 0;
+      }
       termSelectUpdate(id: session.id, col: cell.col, row: cell.row, rightHalf: cell.right);
       // 拖出上下边缘时滚动回看
       final box = context.size;
@@ -601,6 +612,8 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   }
 
   void _onPointerUp(PointerUpEvent event) {
+    final click = _commandClick;
+    _commandClick = null;
     if (!session.started) return;
     final cell = _cellAt(event.localPosition);
     if (_reporting) {
@@ -610,6 +623,14 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
     }
     if (_selecting) {
       _selecting = false;
+      if (click != null &&
+          _cellAt(click) == cell &&
+          currentMods() == 0 &&
+          _composing.isEmpty &&
+          termMoveCommandCursor(id: session.id, col: cell.col, row: cell.row, rightHalf: cell.right)) {
+        _pickedSuggestion = null;
+        _restartBlink();
+      }
       final app = AppScope.read(context);
       if (app.terminal['copyOnSelect'] == true) {
         final text = termSelectionText(id: session.id);
@@ -1004,6 +1025,11 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
             onPointerDown: _onPointerDown,
             onPointerMove: _onPointerMove,
             onPointerUp: _onPointerUp,
+            onPointerCancel: (_) {
+              _commandClick = null;
+              _selecting = false;
+              _reporting = false;
+            },
             onPointerSignal: _onSignal,
             onPointerPanZoomUpdate: (event) => _scrollBy(-event.panDelta.dy, event.localPosition),
             child: Container(

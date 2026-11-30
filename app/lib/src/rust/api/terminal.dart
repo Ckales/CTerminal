@@ -68,6 +68,18 @@ bool termMouse({
   mods: mods,
 );
 
+bool termMoveCommandCursor({
+  required int id,
+  required int col,
+  required int row,
+  required bool rightHalf,
+}) => RustLib.instance.api.crateApiTerminalTermMoveCommandCursor(
+  id: id,
+  col: col,
+  row: row,
+  rightHalf: rightHalf,
+);
+
 /// lines > 0 向上
 void termScroll({
   required int id,

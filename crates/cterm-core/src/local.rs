@@ -229,4 +229,25 @@ impl Transport for LocalTransport {
             false
         }
     }
+
+    fn line_editor_ready(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(pid) = self.pid else { return false };
+            let master = self.master.lock().unwrap();
+            let Some(master) = master.as_ref() else {
+                return false;
+            };
+            // The foreground line editor handles the arrows itself. A canonical or
+            // echoing tty would buffer or print the escape sequences as input.
+            master.process_group_leader() == Some(pid as libc::pid_t)
+                && master.get_termios().is_some_and(|settings| {
+                    settings.local_flags.bits() & (libc::ICANON | libc::ECHO) == 0
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }

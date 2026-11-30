@@ -169,6 +169,11 @@ pub fn term_mouse(id: u32, action: u8, button: u8, col: u16, row: u16, mods: u8)
     session.mouse(&MouseInput { action, button, col, row, mods })
 }
 
+#[frb(sync)]
+pub fn term_move_command_cursor(id: u32, col: u16, row: u16, right_half: bool) -> bool {
+    session(id).is_some_and(|session| session.move_command_cursor(col, row, right_half))
+}
+
 /// lines > 0 向上
 #[frb(sync)]
 pub fn term_scroll(id: u32, lines: i32, col: u16, row: u16) {

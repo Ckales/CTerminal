@@ -15,7 +15,7 @@ pub use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, LineLength};
 use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor};
@@ -45,6 +45,10 @@ pub trait Transport: Send {
     }
     /// Whether the existing connection is at a shell prompt where a command can be sent.
     fn ai_shell_ready(&self) -> bool {
+        false
+    }
+    /// Whether the original foreground process is reading unbuffered terminal input.
+    fn line_editor_ready(&self) -> bool {
         false
     }
 }
@@ -170,12 +174,18 @@ pub struct Session {
     downloads_dir: Mutex<PathBuf>,
     history: Option<Arc<Mutex<History>>>,
     /// 本条命令的起点（第一次按键时的光标）：(行号 + 回看行数, 列)，回看增长时仍指向同一行
-    anchor: Mutex<Option<(i32, usize)>>,
+    anchor: Mutex<Option<CommandAnchor>>,
     ai_execution: Mutex<Option<AiExecution>>,
     ai_changed: Condvar,
     /// Orders user input against AI command injection and blocks user input while capture runs.
     ai_write_gate: Mutex<()>,
     closed: AtomicBool,
+}
+
+struct CommandAnchor {
+    point: (i32, usize),
+    columns: usize,
+    right_prompt: Option<(Column, String)>,
 }
 
 struct AiExecution {
@@ -523,7 +533,6 @@ impl Session {
     /// 在字节发出之前读屏：回车前的字符早已回显，回车本身还没被 shell 处理。
     // ponytail: 回看满了之后起点行号会随滚屏漂移（只在命令长到折行、且位于最底行时发生），要精确需 OSC 133 shell 集成
     fn track_command(&self, data: &[u8]) {
-        let Some(history) = &self.history else { return };
         let term = self.term.lock();
         let mut anchor = self.anchor.lock().unwrap();
         if term.mode().contains(TermMode::ALT_SCREEN) {
@@ -532,10 +541,14 @@ impl Session {
         }
         let cursor = term.grid().cursor.point;
         let history_size = term.history_size() as i32;
-        let start = *anchor.get_or_insert((cursor.line.0 + history_size, cursor.column.0));
         let enter = data == b"\r" || data == b"\r\n";
         if enter {
-            if let Some(start) = anchor_point(&term, start) {
+            if let (Some(history), Some(start)) = (
+                &self.history,
+                anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor_point(&term, anchor.point)),
+            ) {
                 let end = term.line_search_right(cursor);
                 history
                     .lock()
@@ -552,6 +565,22 @@ impl Session {
             || data == [0x0c]
         {
             *anchor = None;
+        } else if anchor.is_none() && !data.is_empty() {
+            let right_prompt = (cursor.column.0 + 1..term.columns())
+                .map(Column)
+                .find(|&col| term.grid()[cursor.line][col].c != ' ')
+                .map(|col| {
+                    let start = Point::new(cursor.line, col);
+                    (
+                        col,
+                        term.bounds_to_string(start, term.line_search_right(start)),
+                    )
+                });
+            *anchor = Some(CommandAnchor {
+                point: (cursor.line.0 + history_size, cursor.column.0),
+                columns: term.columns(),
+                right_prompt,
+            });
         }
     }
 
@@ -561,7 +590,7 @@ impl Session {
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
-        let start = anchor_point(term, (*self.anchor.lock().unwrap())?)?;
+        let start = anchor_point(term, self.anchor.lock().unwrap().as_ref()?.point)?;
         let cursor = term.grid().cursor.point;
         if cursor <= start {
             return None;
@@ -637,6 +666,50 @@ impl Session {
             }
             None => false,
         }
+    }
+
+    /// Move the active command's editing cursor using ordinary shell arrow keys.
+    pub fn move_command_cursor(&self, col: u16, row: u16, right_half: bool) -> bool {
+        let _gate = self.ai_write_gate.lock().unwrap();
+        if self.closed.load(Ordering::Acquire)
+            || self.zmodem_active.load(Ordering::Acquire)
+            || self.ai_execution.lock().unwrap().is_some()
+        {
+            return false;
+        }
+        let bytes = {
+            let term = self.term.lock();
+            let anchor = self.anchor.lock().unwrap();
+            let Some(distance) = anchor
+                .as_ref()
+                .and_then(|anchor| command_cursor_distance(&term, anchor, col, row, right_half))
+            else {
+                return false;
+            };
+            if distance == 0 {
+                return false;
+            }
+            let key = KeyInput {
+                key: if distance < 0 {
+                    "ArrowLeft"
+                } else {
+                    "ArrowRight"
+                }
+                .into(),
+                ..KeyInput::default()
+            };
+            let Some(arrow) = input::encode_key(&key, *term.mode()) else {
+                return false;
+            };
+            arrow.repeat(distance.unsigned_abs())
+        };
+        self.transport
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|transport| {
+                transport.line_editor_ready() && transport.write(&bytes).is_ok()
+            })
     }
 
     /// 滚轮：鼠标上报 > 备用屏幕方向键 > 滚动回看
@@ -1024,6 +1097,91 @@ fn anchor_point<T>(term: &Term<T>, (line, col): (i32, usize)) -> Option<Point> {
     Some(Point::new(line, Column(col.min(term.columns() - 1))))
 }
 
+fn command_cursor_distance<T>(
+    term: &Term<T>,
+    anchor: &CommandAnchor,
+    col: u16,
+    row: u16,
+    right_half: bool,
+) -> Option<isize> {
+    let grid = term.grid();
+    let columns = term.columns();
+    if term
+        .mode()
+        .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+        || !term.mode().contains(TermMode::SHOW_CURSOR)
+        || grid.display_offset() != 0
+        || columns != anchor.columns
+        || col as usize >= columns
+        || row as usize >= term.screen_lines()
+    {
+        return None;
+    }
+
+    let start = anchor_point(term, anchor.point)?;
+    let cursor = grid.cursor.point;
+    let target = Point::new(Line(row as i32), Column(col as usize));
+    if cursor < start || target.line < start.line {
+        return None;
+    }
+
+    let mut last = start.line;
+    while last < term.bottommost_line()
+        && grid[last][Column(columns - 1)]
+            .flags
+            .contains(Flags::WRAPLINE)
+    {
+        last += 1;
+    }
+    if cursor.line > last || target.line > last {
+        return None;
+    }
+
+    let mut end = grid[last].line_length().0;
+    if last == start.line {
+        if let Some((column, text)) = &anchor.right_prompt {
+            let right_prompt = Point::new(last, *column);
+            if cursor < right_prompt
+                && term.bounds_to_string(right_prompt, term.line_search_right(right_prompt))
+                    == *text
+            {
+                end = (start.column.0..column.0)
+                    .rev()
+                    .find(|&col| {
+                        let cell = &grid[last][Column(col)];
+                        cell.c != ' ' || cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    })
+                    .map_or(start.column.0, |col| col + 1);
+            }
+        }
+    }
+    let cursor_column = cursor.column.0 + usize::from(grid.cursor.input_needs_wrap);
+    if last == cursor.line {
+        end = end.max(cursor_column);
+    }
+
+    let flags = grid[target.line][target.column].flags;
+    let step_over_cell = flags.contains(Flags::WIDE_CHAR_SPACER)
+        || (right_half && !flags.contains(Flags::WIDE_CHAR));
+    let offset = |line: Line, column: usize| (line.0 - start.line.0) as usize * columns + column;
+    let clicked = offset(target.line, target.column.0 + usize::from(step_over_cell));
+    if clicked < start.column.0 {
+        return None;
+    }
+    let clicked = clicked.min(offset(last, end));
+    let current = offset(cursor.line, cursor_column);
+    let steps = (current.min(clicked)..current.max(clicked))
+        .filter(|&offset| {
+            let line = start.line + (offset / columns) as i32;
+            let column = Column(offset % columns);
+            !grid[line][column]
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        })
+        .count() as isize;
+    Some(if clicked < current { -steps } else { steps })
+}
+
 const SUGGESTION_LIMIT: usize = 8;
 
 fn viewport_point<T>(term: &Term<T>, col: u16, row: u16) -> Point {
@@ -1069,6 +1227,10 @@ mod tests {
             self.sizes.lock().unwrap().push(size);
         }
         fn close(&mut self) {}
+
+        fn line_editor_ready(&self) -> bool {
+            true
+        }
     }
 
     const SIZE: WinSize = WinSize {
@@ -1176,6 +1338,30 @@ mod tests {
         assert!(session.search("beta", true).unwrap());
         assert!(!session.search("", true).unwrap());
         assert_eq!(harness.match_row(), None);
+    }
+
+    #[test]
+    fn click_moves_only_the_active_command_and_excludes_the_right_prompt() {
+        let harness = Harness::new();
+        let session = &harness.session;
+        harness.feed("earlier output\r\n$ \x1b[15Gright\x1b[3G");
+        session.input(b"http");
+        assert_eq!(harness.take_written(), b"http");
+        harness.feed("http");
+
+        assert!(!session.move_command_cursor(0, 0, false));
+        assert!(!session.move_command_cursor(0, 1, false));
+        assert!(session.move_command_cursor(2, 1, false));
+        assert_eq!(harness.take_written(), b"\x1b[D".repeat(4));
+        harness.feed("\x1b[3G");
+        assert!(session.move_command_cursor(13, 1, false));
+        assert_eq!(harness.take_written(), b"\x1b[C".repeat(4));
+
+        harness.feed("\x1b[?1000h");
+        assert!(!session.move_command_cursor(3, 1, false));
+        harness.feed("\x1b[?1000l\x1b[?1049h");
+        assert!(!session.move_command_cursor(3, 1, false));
+        assert!(harness.take_written().is_empty());
     }
 
     #[test]

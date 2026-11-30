@@ -40,6 +40,15 @@ final _shProfile = {
   },
 };
 
+final _zshProfile = {
+  ..._shProfile,
+  'options': {
+    'command': '/bin/zsh',
+    'args': ['-f'],
+    'env': [['PS1', r'$ '], ['RPROMPT', 'right-prompt']],
+  },
+};
+
 String screen(TerminalSession session) {
   final frame = session.frame;
   if (frame == null) return '';
@@ -101,12 +110,13 @@ void main() {
     await RustLib.init(externalLibrary: ExternalLibrary.open(_dylib));
   });
 
-  Future<AppState> boot(WidgetTester tester) async {
+  Future<AppState> boot(WidgetTester tester, {Map<String, Object>? profile}) async {
+    final shell = profile ?? _shProfile;
     final config = jsonDecode(rust.configDefaults()) as Map<String, dynamic>;
     config['application']['enableWelcomeTab'] = false;
     config['application']['restoreTabs'] = false;
-    config['application']['defaultProfile'] = 'test:sh';
-    config['profiles'] = [_shProfile];
+    config['application']['defaultProfile'] = shell['id'];
+    config['profiles'] = [shell];
     final saved = await tester.runAsync(() => rust.configSave(json: jsonEncode(config)));
     final app = AppState(config: jsonDecode(saved!) as Map<String, dynamic>);
     await tester.runAsync(app.reloadProfiles);
@@ -183,6 +193,79 @@ void main() {
           await paste;
           expect(screen(session), isNot(contains('paste-cancel')));
         }
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      }
+    });
+
+    testWidgets('单击本地 zsh 命令中的字符边界移动编辑光标，拖选保留光标位置', (tester) async {
+      final app = await boot(tester, profile: _zshProfile);
+      final session = app.activeSession!;
+      final paint = find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter is TerminalPainter);
+      final painter = tester.widget<CustomPaint>(paint).painter! as TerminalPainter;
+      const command = 'go run main.go http';
+      const promptWidth = 2;
+
+      Offset at(double col) => tester.getTopLeft(paint) + Offset(
+        painter.padding + col * painter.metrics.cellWidth,
+        painter.padding + (session.frame!.cursorRow + 0.5) * painter.metrics.cellHeight,
+      );
+
+      try {
+        tester.testTextInput.enterText(command);
+        await waitFor(tester, () => screen(session).contains(command), what: '待编辑命令');
+        final end = promptWidth + command.length;
+        final h = promptWidth + command.indexOf('http');
+        expect(session.frame!.cursorCol, end);
+
+        final drag = await tester.startGesture(at(h + 0.25), kind: PointerDeviceKind.mouse);
+        await drag.moveTo(at(end + 0.25));
+        await drag.up();
+        await tester.pump();
+        expect(termSelectionText(id: session.id), 'http');
+        expect(session.frame!.cursorCol, end);
+
+        await tester.tapAt(at(h - 0.15), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == h, what: '单击跳到 h 前');
+        await tester.tapAt(at(session.frame!.cols - 3.75), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == end, what: '右提示符外的空白不计入命令');
+        await tester.tapAt(at(h + 0.25), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == h, what: '再次跳到 h 前');
+        await tester.tapAt(at(end + 0.25), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == end, what: '向右跳回命令末尾');
+        await tester.tapAt(at(h + 0.25), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == h, what: '再次跳到 h 前');
+        tester.testTextInput.enterText('https://');
+        await waitFor(tester, () => screen(session).contains('go run main.go https://http'), what: '新文字插入到 h 前');
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      }
+    });
+
+    testWidgets('单击本地 zsh 折行命令中的宽字符边界', (tester) async {
+      final app = await boot(tester, profile: _zshProfile);
+      final session = app.activeSession!;
+      final paint = find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter is TerminalPainter);
+      final painter = tester.widget<CustomPaint>(paint).painter! as TerminalPainter;
+      final startRow = session.frame!.cursorRow;
+      final width = session.frame!.cols;
+
+      Offset at(double col, int row) => tester.getTopLeft(paint) + Offset(
+        painter.padding + col * painter.metrics.cellWidth,
+        painter.padding + (row + 0.5) * painter.metrics.cellHeight,
+      );
+
+      try {
+        tester.testTextInput.enterText('echo 中${'x' * width}');
+        await waitFor(tester, () => session.frame!.cursorRow == startRow + 1, what: '命令折到下一行');
+        await tester.tapAt(at(7.25, startRow), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorRow == startRow && session.frame!.cursorCol == 7, what: '跨行跳到宽字符左侧');
+        await tester.tapAt(at(8.75, startRow), kind: PointerDeviceKind.mouse);
+        await waitFor(tester, () => session.frame!.cursorCol == 9, what: '跨过宽字符只移动一次');
+        tester.testTextInput.enterText('-');
+        await waitFor(tester, () => screen(session).contains('echo 中-x'), what: '宽字符之后插入');
       } finally {
         await tester.pumpWidget(const SizedBox());
         app.dispose();
