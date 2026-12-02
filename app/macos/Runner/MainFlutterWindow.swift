@@ -108,6 +108,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
           self.restoreInputSource()
         }
         result(nil)
+      case "readClipboardImage":
+        result(clipboardImage(from: .general).map { FlutterStandardTypedData(bytes: $0) })
       case "pickFiles":
         // ZMODEM 上传（远端 rz 在等）、选私钥：多选文件，取消返回空列表
         let panel = NSOpenPanel()
@@ -253,6 +255,15 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     let status = TISSelectInputSource(source)
     if status != noErr { NSLog("恢复原输入法失败：%d", status) }
   }
+}
+
+private func clipboardImage(from pasteboard: NSPasteboard) -> Data? {
+  if let png = pasteboard.data(forType: .png), !png.isEmpty {
+    return png
+  }
+  let bitmap = NSBitmapImageRep.imageReps(with: pasteboard)?
+    .first(where: { $0 is NSBitmapImageRep }) as? NSBitmapImageRep
+  return bitmap?.representation(using: .png, properties: [:])
 }
 
 /// 系统级快捷键。用 Carbon 的 RegisterEventHotKey：不需要“辅助功能”权限，应用在后台时也能触发

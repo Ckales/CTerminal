@@ -10,6 +10,7 @@ import 'package:cterminal/theme.dart';
 import 'package:cterminal/ui/ai_workspace.dart';
 import 'package:cterminal/ui/settings/ai_page.dart';
 import 'package:cterminal/window_control.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -43,6 +44,7 @@ class _FakeApi extends Fake implements RustLibApi {
           String messages,
           String context,
           int terminalId,
+          String? targetsJson,
           StreamController<ai.AiChatEvent> events,
         })
       >[];
@@ -102,6 +104,7 @@ class _FakeApi extends Fake implements RustLibApi {
     required String messagesJson,
     required String context,
     required int terminalId,
+    String? targetsJson,
   }) {
     final events = StreamController<ai.AiChatEvent>();
     agentChats.add((
@@ -110,6 +113,7 @@ class _FakeApi extends Fake implements RustLibApi {
       messages: messagesJson,
       context: context,
       terminalId: terminalId,
+      targetsJson: targetsJson,
       events: events,
     ));
     return events.stream;
@@ -222,8 +226,14 @@ TerminalSession _session(String id) => TerminalSession(
 void _emitToolCall(
   StreamController<ai.AiChatEvent> events, {
   String command = 'pwd',
+  int? terminalId,
   bool done = true,
 }) {
+  final arguments = <String, dynamic>{
+    'command': command,
+    'description': '查看当前目录',
+  };
+  if (terminalId != null) arguments['terminal_id'] = terminalId;
   events.add(
     ai.AiChatEvent(
       kind: 'tool_calls',
@@ -236,10 +246,7 @@ void _emitToolCall(
             'type': 'function',
             'function': {
               'name': 'execute_terminal_command',
-              'arguments': jsonEncode({
-                'command': command,
-                'description': '查看当前目录',
-              }),
+              'arguments': jsonEncode(arguments),
             },
           },
         ],
@@ -319,14 +326,22 @@ void main() {
 
   testWidgets('消息和草稿保存到本地，重建后可从历史恢复并独立续聊', (tester) async {
     final app = await mountWorkspace(tester);
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'saved question');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'saved question',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    api.chats.single.events.add(const ai.AiChatEvent(kind: 'delta', text: 'saved answer'));
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'saved answer'),
+    );
     api.chats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
     await tester.pump(const Duration(milliseconds: 400));
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'next draft');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'next draft',
+    );
     await app.saveState();
     final stored = jsonDecode(api.history) as List;
     expect(stored.single['messages'], [
@@ -337,33 +352,160 @@ void main() {
     expect(stored.single.containsKey('terminalId'), isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
-    final reopened = await mountWorkspace(tester, sessions: [_session('different')], startSessions: true);
+    final reopened = await mountWorkspace(
+      tester,
+      sessions: [_session('different')],
+      startSessions: true,
+    );
     await tester.tap(find.byTooltip('历史会话'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('saved question'));
     await tester.pumpAndSettle();
     expect(find.text('saved answer'), findsOneWidget);
-    expect(tester.widget<TextField>(find.byKey(const ValueKey('ai-input'))).controller!.text, 'next draft');
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('ai-input')))
+          .controller!
+          .text,
+      'next draft',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     expect(api.agentChats, isEmpty);
     expect(api.chats, hasLength(2));
-    expect(jsonDecode(api.chats.last.messages), contains(equals({'role': 'assistant', 'content': 'saved answer'})));
+    expect(
+      jsonDecode(api.chats.last.messages),
+      contains(equals({'role': 'assistant', 'content': 'saved answer'})),
+    );
     reopened.dispose();
   });
 
+  testWidgets('图片可预览、保存为草稿并单独发送', (tester) async {
+    const dataUrl =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII=';
+    api.history = jsonEncode([
+      {
+        'id': 'image-draft',
+        'messages': [],
+        'draft': 'image draft',
+        'draftImages': [dataUrl],
+        'context': '',
+        'presetId': null,
+        'partial': '',
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('image draft'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Image), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), '');
+    await tester.pump();
+    await app.saveState();
+    final saved = jsonDecode(api.history) as List;
+    expect(saved.single['draftImages'], [dataUrl]);
+
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final sent = jsonDecode(api.chats.single.messages) as List;
+    expect(sent.last['role'], 'user');
+    expect(sent.last['content'], '');
+    expect(sent.last['images'], [dataUrl]);
+    expect(find.byType(Image), findsOneWidget);
+    api.chats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('AI 输入框快捷粘贴图片，文字剪贴板沿用文本粘贴', (tester) async {
+    const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII=';
+    var clipboardHasImage = true;
+    final app = await mountWorkspace(tester);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(WindowControl.channel, (call) async {
+      return call.method == 'readClipboardImage' && clipboardHasImage
+          ? base64Decode(png)
+          : null;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      return switch (call.method) {
+        'Clipboard.getData' => clipboardHasImage ? null : {'text': '粘贴的文字'},
+        'Clipboard.hasStrings' => {'value': !clipboardHasImage},
+        _ => null,
+      };
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(WindowControl.channel, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    final input = find.byKey(const ValueKey('ai-input'));
+    final controller = tester.widget<TextField>(input).controller!;
+    await tester.enterText(input, '保留原来的文字');
+
+    Future<void> paste() async {
+      final modifier = defaultTargetPlatform == TargetPlatform.macOS
+          ? LogicalKeyboardKey.metaLeft
+          : LogicalKeyboardKey.controlLeft;
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pumpAndSettle();
+    }
+
+    await paste();
+    expect(find.byType(Image), findsOneWidget);
+    expect(controller.text, '保留原来的文字');
+    expect(api.chats, isEmpty);
+    await app.saveState();
+    expect((jsonDecode(api.history) as List).single['draftImages'], [
+      'data:image/png;base64,$png',
+    ]);
+
+    clipboardHasImage = false;
+    controller.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: controller.text.length,
+    );
+    await paste();
+    expect(controller.text, '粘贴的文字');
+    expect(find.byType(Image), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  }, variant: TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}));
+
   testWidgets('新对话归档旧草稿，历史支持打开和删除', (tester) async {
     final app = await mountWorkspace(tester);
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'archived draft');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'archived draft',
+    );
     await tester.tap(find.byTooltip('新对话'));
     await tester.pumpAndSettle();
-    expect(tester.widget<TextField>(find.byKey(const ValueKey('ai-input'))).controller!.text, isEmpty);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('ai-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
     await tester.tap(find.byTooltip('历史会话'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('archived draft'));
     await tester.pumpAndSettle();
-    expect(tester.widget<TextField>(find.byKey(const ValueKey('ai-input'))).controller!.text, 'archived draft');
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('ai-input')))
+          .controller!
+          .text,
+      'archived draft',
+    );
     await tester.tap(find.byTooltip('历史会话'));
     await tester.pumpAndSettle();
     expect(jsonDecode(api.history), hasLength(1), reason: api.history);
@@ -378,12 +520,21 @@ void main() {
 
   testWidgets('关闭终端后历史仍保留未完成回复', (tester) async {
     final session = _session('first');
-    final app = await mountWorkspace(tester, sessions: [session], startSessions: true);
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'partial question');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'partial question',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    api.agentChats.single.events.add(const ai.AiChatEvent(kind: 'delta', text: 'partial answer'));
+    api.agentChats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'partial answer'),
+    );
     await tester.pump(const Duration(milliseconds: 40));
     app.closeTab(app.tabs.first);
     await tester.pumpAndSettle();
@@ -399,7 +550,11 @@ void main() {
 
   testWidgets('终端关闭后迟到的执行结果仍写入历史', (tester) async {
     final session = _session('first');
-    final app = await mountWorkspace(tester, sessions: [session], startSessions: true);
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+    );
     api.nextToolExecution = Completer<String>();
     await tester.enterText(find.byKey(const ValueKey('ai-input')), 'inspect');
     await tester.pump();
@@ -412,11 +567,21 @@ void main() {
     await tester.pump();
     app.closeTab(app.tabs.first);
     await tester.pump();
-    api.nextToolExecution!.complete(jsonEncode({'status': 'completed', 'output': 'late output', 'exitCode': 0}));
+    api.nextToolExecution!.complete(
+      jsonEncode({
+        'status': 'completed',
+        'output': 'late output',
+        'exitCode': 0,
+      }),
+    );
     await tester.pumpAndSettle();
-    final messages = (jsonDecode(api.history) as List).single['messages'] as List;
+    final messages =
+        (jsonDecode(api.history) as List).single['messages'] as List;
     expect(messages.last['role'], 'tool');
-    expect(jsonDecode(messages.last['content'] as String)['output'], 'late output');
+    expect(
+      jsonDecode(messages.last['content'] as String)['output'],
+      'late output',
+    );
     expect(api.agentChats, hasLength(1));
     app.dispose();
   });
@@ -425,7 +590,10 @@ void main() {
     api.history = '{';
     api.failHistoryLoad = true;
     final app = await mountWorkspace(tester);
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'do not overwrite');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'do not overwrite',
+    );
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.textContaining('读取历史会话失败'), findsOneWidget);
     await app.saveState();
@@ -546,6 +714,37 @@ void main() {
     await tester.tap(find.text('复制'));
     await tester.pump();
     expect(clipboard, 'echo ready');
+    app.dispose();
+  });
+
+  testWidgets('SDK 状态事件显示安装进度且不结束请求', (tester) async {
+    final app = await mountWorkspace(tester);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'use Cline');
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'status', text: '正在安装 SDK…'),
+    );
+    await tester.pump();
+
+    expect(find.text('正在安装 SDK…'), findsOneWidget);
+    expect(find.byTooltip('停止生成'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byKey(const ValueKey('ai-input'))).enabled,
+      isTrue,
+    );
+
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'ready'),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('正在安装 SDK…'), findsNothing);
+    expect(find.textContaining('ready', findRichText: true), findsOneWidget);
+    api.chats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
   });
 
@@ -817,7 +1016,7 @@ void main() {
     expect(api.agentChats, hasLength(2));
     expect(find.text('确认执行'), findsNothing);
     _emitToolCall(api.agentChats.last.events, command: 'rm -rf example');
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
     expect(api.toolExecutions, hasLength(1));
     expect(find.text('确认执行'), findsOneWidget);
     await tester.ensureVisible(find.text('拒绝执行'));
@@ -912,6 +1111,294 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.toolExecutions, isEmpty);
     expect(find.text('确认执行'), findsOneWidget);
+    app.dispose();
+  });
+
+  testWidgets('目标选择器可选中当前标签的全部分屏', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    app.combineTabs();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('选中当前分屏'));
+    await tester.pump();
+    expect(
+      tester.widget<CheckboxListTile>(find.byKey(ValueKey('ai-target-${shell.id}'))).value,
+      isTrue,
+    );
+    expect(
+      tester.widget<CheckboxListTile>(find.byKey(ValueKey('ai-target-${admin.id}'))).value,
+      isTrue,
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    app.dispose();
+  });
+
+  testWidgets('切换分屏焦点保留 AI 对话和目标，显式选择才改变目标', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    app.combineTabs();
+    final tab = app.activeTab! as TerminalTab;
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('ai-input'));
+    await tester.enterText(input, 'inspect shell');
+
+    app.focusPane(tab, admin);
+    await tester.pumpAndSettle();
+    expect(app.activeSession, same(admin));
+    expect(tester.widget<TextField>(input).controller!.text, 'inspect shell');
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.agentChats.single.terminalId, shell.id);
+    expect(api.agentChats.single.targetsJson, isNull);
+
+    app.focusPane(tab, shell);
+    await tester.pump();
+    app.focusPane(tab, admin);
+    api.agentChats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'shell result'),
+    );
+    api.agentChats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+    expect(find.text('shell result'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    final shellCheckbox = find.byKey(ValueKey('ai-target-${shell.id}'));
+    final adminCheckbox = find.byKey(ValueKey('ai-target-${admin.id}'));
+    expect(tester.widget<CheckboxListTile>(shellCheckbox).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(adminCheckbox).value, isFalse);
+    await tester.tap(adminCheckbox);
+    await tester.tap(shellCheckbox);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(input, 'now inspect admin');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final followUp = api.agentChats.last;
+    expect(jsonDecode(followUp.targetsJson!) as List, [
+      {'id': admin.id, 'label': '${tab.title} · ${admin.title}'},
+    ]);
+    expect(
+      jsonDecode(followUp.messages),
+      contains({'role': 'assistant', 'content': 'shell result'}),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('多终端目标默认选择活动终端并把所选目标传给下一次请求', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    expect(find.text('shell'), findsWidgets);
+    expect(find.text('admin'), findsWidgets);
+    final shellCheckbox = find.byKey(ValueKey('ai-target-${shell.id}'));
+    final adminCheckbox = find.byKey(ValueKey('ai-target-${admin.id}'));
+    expect(tester.widget<CheckboxListTile>(shellCheckbox).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(adminCheckbox).value, isFalse);
+    await tester.tap(adminCheckbox);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'inspect both',
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.agentChats, hasLength(1));
+    expect(jsonDecode(api.agentChats.single.targetsJson!) as List, [
+      {'id': shell.id, 'label': 'shell'},
+      {'id': admin.id, 'label': 'admin'},
+    ]);
+    app.dispose();
+  });
+
+  testWidgets('工具确认和结果归属指定窗格，切换活动标签不改变路由', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('ai-target-${admin.id}')),
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'run on admin',
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+
+    _emitToolCall(api.agentChats.single.events, terminalId: admin.id);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.textContaining('admin'), findsWidgets);
+    app.selectTab(1);
+    await tester.pumpAndSettle();
+    expect(find.text('确认执行'), findsNothing);
+    app.selectTab(0);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('确认执行'));
+    expect(find.textContaining('admin · #${admin.id}'), findsOneWidget);
+    api.nextToolExecution = Completer<String>();
+    await tester.tap(find.text('确认执行'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.toolExecutions.single.terminalId, admin.id);
+    api.nextToolExecution!.complete(
+      jsonEncode({
+        'terminal': 'admin',
+        'terminalId': admin.id,
+        'output': 'admin output',
+        'exitCode': 0,
+        'status': 'completed',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    final continuation = api.agentChats.last;
+    final toolResult = (jsonDecode(continuation.messages) as List)
+        .cast<Map<String, dynamic>>()
+        .singleWhere((message) => message['role'] == 'tool');
+    expect(
+      jsonDecode(toolResult['content'] as String),
+      containsPair('terminal', 'admin'),
+    );
+    expect(find.textContaining('admin output'), findsOneWidget);
+    app.dispose();
+  });
+
+  testWidgets('已关闭或重启的所选目标不能执行待确认命令', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('ai-target-${admin.id}')),
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'run on admin',
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    _emitToolCall(api.agentChats.single.events, terminalId: admin.id);
+    await tester.pump(const Duration(milliseconds: 50));
+
+    admin.restart();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('确认执行'));
+    await tester.tap(find.text('确认执行'));
+    await tester.pumpAndSettle();
+    expect(api.toolExecutions, isEmpty);
+    expect(find.text('所选终端已关闭或重启，请重新选择目标终端'), findsWidgets);
+    app.dispose();
+  });
+
+  testWidgets('所选目标关闭后待确认命令失效', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('ai-target-${admin.id}')),
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'run on admin',
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    _emitToolCall(api.agentChats.single.events, terminalId: admin.id);
+    await tester.pump(const Duration(milliseconds: 50));
+
+    app.closeTab(app.tabs[1]);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('确认执行'));
+    await tester.tap(find.text('确认执行'));
+    await tester.pumpAndSettle();
+    expect(api.toolExecutions, isEmpty);
+    expect(find.text('所选终端已关闭或重启，请重新选择目标终端'), findsWidgets);
+    app.dispose();
+  });
+
+  testWidgets('工具调用指向未选择的终端时不显示确认或执行', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final other = _session('other');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin, other],
+      startSessions: true,
+    );
+    await tester.tap(find.byKey(const ValueKey('ai-targets')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('ai-target-${admin.id}')),
+    );
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'run elsewhere',
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    _emitToolCall(api.agentChats.single.events, terminalId: other.id);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('工具请求的终端不在所选目标中'), findsOneWidget);
+    expect(find.text('确认执行'), findsNothing);
+    expect(api.toolExecutions, isEmpty);
     app.dispose();
   });
 

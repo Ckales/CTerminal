@@ -96,6 +96,46 @@ class PaneTree<T> {
     }
   }
 
+  /// Inserts an existing pane subtree beside [target] without changing either
+  /// tree's existing split ratios.
+  bool graft(T target, PaneNode<T> subtree, SplitSide side) {
+    final leaf = leafOf(target);
+    if (leaf == null || subtree.parent != null) return false;
+
+    final existing = panes;
+    var overlaps = false;
+    void checkOverlap(PaneNode<T> node) {
+      switch (node) {
+        case LeafNode<T>():
+          if (existing.any((pane) => identical(pane, node.pane))) overlaps = true;
+        case SplitNode<T>():
+          for (final child in node.children) {
+            checkOverlap(child);
+          }
+      }
+    }
+
+    checkOverlap(subtree);
+    if (overlaps) return false;
+
+    final vertical = side == SplitSide.top || side == SplitSide.bottom;
+    final before = side == SplitSide.left || side == SplitSide.top;
+    final parent = leaf.parent;
+    final branch = SplitNode<T>(
+      vertical: vertical,
+      children: before ? [subtree, leaf] : [leaf, subtree],
+    );
+    if (parent == null) {
+      root = branch;
+      branch.parent = null;
+    } else {
+      final index = parent.children.indexOf(leaf);
+      parent.children[index] = branch;
+      branch.parent = parent;
+    }
+    return true;
+  }
+
   /// 移除窗格，返回树是否已空。只剩一个子节点的分支会被折叠
   bool remove(T pane) {
     final leaf = leafOf(pane);

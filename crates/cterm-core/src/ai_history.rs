@@ -46,10 +46,16 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("AI 历史第 {} 条消息缺少有效 role", index + 1))?;
         match role {
-            "user" => resumed.push(json!({
-                "role": "user",
-                "content": object.get("content").cloned().unwrap_or(Value::Null)
-            })),
+            "user" => {
+                let mut message = json!({
+                    "role": "user",
+                    "content": object.get("content").cloned().unwrap_or(Value::Null)
+                });
+                if let Some(images) = object.get("images") {
+                    message["images"] = images.clone();
+                }
+                resumed.push(message);
+            }
             "assistant" => {
                 let mut text = object
                     .get("content")
@@ -118,6 +124,22 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                     .and_then(|value| value.get("exitCode"))
                     .and_then(Value::as_i64);
                 let mut text = String::from("Recorded command result");
+                if let Some(target) = result
+                    .as_ref()
+                    .and_then(|value| value.get("terminal"))
+                    .and_then(Value::as_str)
+                {
+                    text.push_str(" (target: ");
+                    text.push_str(target);
+                    if let Some(id) = result
+                        .as_ref()
+                        .and_then(|value| value.get("terminalId"))
+                        .and_then(Value::as_u64)
+                    {
+                        text.push_str(&format!(" #{id}"));
+                    }
+                    text.push(')');
+                }
                 if let Some(status) = status {
                     text.push_str(" (status: ");
                     text.push_str(status);
@@ -219,6 +241,9 @@ fn validate(json: &str) -> Result<(), String> {
                 return Err(error(&format!("的 {field} 必须是字符串或 null")));
             }
         }
+        if object.get("draftImages").is_some_and(|images| !crate::ai::valid_image_list(images)) {
+            return Err(error("的图片附件格式无效"));
+        }
     }
     Ok(())
 }
@@ -233,6 +258,9 @@ fn validate_messages(messages: &[Value]) -> Result<(), String> {
             .ok_or_else(|| error("缺少有效 role"))?;
         if !matches!(role, "user" | "assistant" | "tool") {
             return Err(error("的 role 无效"));
+        }
+        if object.get("images").is_some_and(|images| role != "user" || !crate::ai::valid_image_list(images)) {
+            return Err(error("的图片附件格式无效"));
         }
 
         match (role, object.get("content")) {
@@ -397,6 +425,19 @@ mod tests {
     }
 
     #[test]
+    fn history_resume_keeps_user_image_attachments() {
+        let messages = r#"[{"role":"user","content":"","images":["data:image/png;base64,YQ=="]}]"#;
+        assert_eq!(
+            serde_json::from_str::<Value>(&resume(messages).unwrap()).unwrap(),
+            serde_json::from_str::<Value>(messages).unwrap()
+        );
+        assert!(
+            resume(r#"[{"role":"assistant","content":"","images":["data:image/png;base64,YQ=="]}]"#)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn message_content_and_tool_schema_are_safe_for_ui_and_resume() {
         let record = |messages: Value| {
             json!([{
@@ -479,7 +520,7 @@ mod tests {
                 "type": "function",
                 "function": {"name": "execute_terminal_command", "arguments": "{\"description\":\"Print working directory\",\"command\":\"pwd\"}"}
             }]},
-            {"role": "tool", "tool_call_id": "done-call", "content": "{\"status\":\"ok\",\"output\":\"/tmp/work\",\"exitCode\":0}"}
+            {"role": "tool", "tool_call_id": "done-call", "content": "{\"status\":\"ok\",\"output\":\"/tmp/work\",\"exitCode\":0,\"terminal\":\"Build shell\",\"terminalId\":7}"}
         ])
         .to_string();
         let resumed: Value = serde_json::from_str(&resume(&messages).unwrap()).unwrap();
@@ -501,6 +542,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Recorded command result"));
+        assert!(resumed[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("target: Build shell #7"));
         assert!(resumed[3]["content"]
             .as_str()
             .unwrap()

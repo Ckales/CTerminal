@@ -75,6 +75,18 @@ abstract final class WindowControl {
     }
   }
 
+  /// 读取系统剪贴板里的图片，原生侧统一返回 PNG。
+  static Future<Uint8List?> readClipboardImage() async {
+    try {
+      return await channel.invokeMethod<Uint8List>('readClipboardImage');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (error) {
+      debugPrint('读取剪贴板图片失败：$error');
+      return null;
+    }
+  }
+
   /// Flutter 桌面多窗口尚未稳定：新窗口 = 新进程
   static void newWindow() {
     if (_mac) {

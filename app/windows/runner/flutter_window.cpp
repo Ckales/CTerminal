@@ -3,11 +3,14 @@
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -58,6 +61,69 @@ bool FlutterWindow::OnCreate() {
 namespace {
 
 constexpr int kToggleHotkeyId = 1;
+
+std::vector<uint8_t> CopyGlobalBytes(HGLOBAL memory, size_t size) {
+  if (size == 0) return {};
+  const auto* bytes = static_cast<const uint8_t*>(GlobalLock(memory));
+  if (bytes == nullptr) return {};
+  std::vector<uint8_t> copy(bytes, bytes + size);
+  GlobalUnlock(memory);
+  return copy;
+}
+
+std::vector<uint8_t> EncodeClipboardBitmap(HBITMAP bitmap, HPALETTE palette) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IWICImagingFactory> factory;
+  ComPtr<IWICBitmap> image;
+  ComPtr<IStream> stream;
+  ComPtr<IWICBitmapEncoder> encoder;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(factory.GetAddressOf()))) ||
+      FAILED(factory->CreateBitmapFromHBITMAP(bitmap, palette,
+                                             WICBitmapIgnoreAlpha,
+                                             image.GetAddressOf())) ||
+      FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf())) ||
+      FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr,
+                                    encoder.GetAddressOf())) ||
+      FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+      FAILED(encoder->CreateNewFrame(frame.GetAddressOf(), nullptr)) ||
+      FAILED(frame->Initialize(nullptr)) ||
+      FAILED(frame->WriteSource(image.Get(), nullptr)) ||
+      FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+    return {};
+  }
+  HGLOBAL memory = nullptr;
+  STATSTG info = {};
+  if (FAILED(GetHGlobalFromStream(stream.Get(), &memory)) ||
+      FAILED(stream->Stat(&info, STATFLAG_NONAME)) ||
+      info.cbSize.QuadPart > GlobalSize(memory)) {
+    return {};
+  }
+  return CopyGlobalBytes(memory, static_cast<size_t>(info.cbSize.QuadPart));
+}
+
+std::vector<uint8_t> ReadClipboardImage(HWND hwnd) {
+  if (!OpenClipboard(hwnd)) return {};
+  struct ClipboardScope {
+    ~ClipboardScope() { CloseClipboard(); }
+  } clipboard;
+
+  static const UINT png_format = RegisterClipboardFormatW(L"PNG");
+  if (png_format != 0) {
+    auto memory = GetClipboardData(png_format);
+    if (memory != nullptr) {
+      auto png = CopyGlobalBytes(memory, GlobalSize(memory));
+      if (!png.empty()) return png;
+    }
+  }
+  // Windows can synthesize CF_BITMAP from CF_DIB or CF_DIBV5.
+  auto bitmap = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+  if (bitmap == nullptr) return {};
+  auto palette = static_cast<HPALETTE>(GetClipboardData(CF_PALETTE));
+  return EncodeClipboardBitmap(bitmap, palette);
+}
 
 // 与 Dart 侧 Hotkey 的按键名一致
 UINT VirtualKeyFor(const std::string& key) {
@@ -206,6 +272,15 @@ void FlutterWindow::HandleWindowCall(const flutter::MethodCall<flutter::Encodabl
       SetTitleBarTheme(FlagOf(*map, "dark"), Uint32Of(*map, "background"), Uint32Of(*map, "text"));
     }
     result->Success();
+    return;
+  }
+  if (call.method_name() == "readClipboardImage") {
+    auto png = ReadClipboardImage(GetHandle());
+    if (png.empty()) {
+      result->Success();
+    } else {
+      result->Success(flutter::EncodableValue(std::move(png)));
+    }
     return;
   }
   if (call.method_name() == "pickFiles") {

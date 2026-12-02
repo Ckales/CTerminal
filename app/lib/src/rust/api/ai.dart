@@ -40,19 +40,21 @@ Future<String> aiChat({
   context: context,
 );
 
-/// 工具模式始终绑定发起请求的终端 id，UI 只展示确认和传回结果。
+/// 工具模式以发起请求的终端作为对话锚点；可选目标列表限定命令提案范围。
 Stream<AiChatEvent> aiAgentStream({
   required int requestId,
   required String presetId,
   required String messagesJson,
   required String context,
   required int terminalId,
+  String? targetsJson,
 }) => RustLib.instance.api.crateApiAiAiAgentStream(
   requestId: requestId,
   presetId: presetId,
   messagesJson: messagesJson,
   context: context,
   terminalId: terminalId,
+  targetsJson: targetsJson,
 );
 
 Future<String> aiToolExecute({

@@ -89,6 +89,7 @@ abstract class RustLibApi extends BaseApi {
     required String messagesJson,
     required String context,
     required int terminalId,
+    String? targetsJson,
   });
 
   Future<String> crateApiAiAiChat({
@@ -336,6 +337,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String messagesJson,
     required String context,
     required int terminalId,
+    String? targetsJson,
   }) {
     final sink = RustStreamSink<AiChatEvent>();
     unawaited(
@@ -348,6 +350,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             sse_encode_String(messagesJson, serializer);
             sse_encode_String(context, serializer);
             sse_encode_u_32(terminalId, serializer);
+            sse_encode_opt_String(targetsJson, serializer);
             sse_encode_StreamSink_ai_chat_event_Sse(sink, serializer);
             pdeCallFfi(
               generalizedFrbRustBinding,
@@ -367,6 +370,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             messagesJson,
             context,
             terminalId,
+            targetsJson,
             sink,
           ],
           apiImpl: this,
@@ -384,6 +388,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       "messagesJson",
       "context",
       "terminalId",
+      "targetsJson",
       "sink",
     ],
   );

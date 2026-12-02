@@ -99,29 +99,55 @@ impl Default for AiPromptPreset {
     }
 }
 
+// ID、名称、旧内置文本、新内置文本。旧值用于识别已保存且未编辑的预设。
+const BUILTIN_AI_PRESETS: [(&str, &str, &str, &str); 4] = [
+    (
+        "general",
+        "通用终端助手",
+        "你是终端中的通用助手。结合对话和提供的终端上下文回答问题，先给清晰结论，再给必要步骤。回复使用用户当前的语言。",
+        "你是通用终端助手。根据用户的目标和已提供的上下文，先给结论，再给必要步骤。涉及当前环境的目录、版本或运行状态时，依据实际信息回答；推测和未确认的信息要说明。只有缺少的信息会改变答案时才追问。",
+    ),
+    (
+        "command",
+        "命令编写",
+        "根据用户目标编写适用于其 shell 的命令。说明命令用途和关键参数；涉及删除、覆盖或系统修改时，先明确说明影响并提供安全预览方式。回复使用用户当前的语言。",
+        "根据用户目标编写适用于其操作系统和 shell 的命令，给出可复制的命令及关键参数。说明必要的前提、占位符和影响；有平台差异时注明适用条件。涉及删除、覆盖或系统修改时，说明影响并在可行时给出预览方式。用户明确要求执行或现场验证时再申请运行。",
+    ),
+    (
+        "diagnose",
+        "报错排查",
+        "根据报错和终端上下文定位最可能的原因，区分已知事实与推测，并给出按风险从低到高的排查步骤。需要现场验证时请求终端工具，并在用户确认执行后根据结果继续分析；未拿到结果前不要声称已验证。回复使用用户当前的语言。",
+        "根据报错、发生条件和终端上下文排查。先指出关键报错和它能说明什么，再选择能区分可能原因的检查。有终端工具时按实际结果推进；缺少现场结果时说明待验证的原因和下一步。给出修复建议时，说明完成后如何验证。",
+    ),
+    (
+        "explain",
+        "命令解释",
+        "解释用户给出的命令或终端输出，按组成部分说明作用、输入输出和可能影响；指出危险操作。回复使用用户当前的语言。",
+        "解释用户给出的命令或终端输出。对命令说明整体用途和关键参数，必要时说明管道、重定向、变量和引用怎样改变行为，以及会影响哪些文件或进程。对输出解释关键行，区分它能证明什么和还无法判断什么。用户只要求解释时，直接说明其含义。",
+    ),
+];
+
 pub fn default_ai_prompt_presets() -> Vec<AiPromptPreset> {
-    vec![
-        AiPromptPreset {
-            id: "general".into(),
-            name: "通用终端助手".into(),
-            prompt: "你是终端中的通用助手。结合对话和提供的终端上下文回答问题，先给清晰结论，再给必要步骤。回复使用用户当前的语言。".into(),
-        },
-        AiPromptPreset {
-            id: "command".into(),
-            name: "命令编写".into(),
-            prompt: "根据用户目标编写适用于其 shell 的命令。说明命令用途和关键参数；涉及删除、覆盖或系统修改时，先明确说明影响并提供安全预览方式。回复使用用户当前的语言。".into(),
-        },
-        AiPromptPreset {
-            id: "diagnose".into(),
-            name: "报错排查".into(),
-            prompt: "根据报错和终端上下文定位最可能的原因，区分已知事实与推测，并给出按风险从低到高的排查步骤。需要现场验证时请求终端工具，并在用户确认执行后根据结果继续分析；未拿到结果前不要声称已验证。回复使用用户当前的语言。".into(),
-        },
-        AiPromptPreset {
-            id: "explain".into(),
-            name: "命令解释".into(),
-            prompt: "解释用户给出的命令或终端输出，按组成部分说明作用、输入输出和可能影响；指出危险操作。回复使用用户当前的语言。".into(),
-        },
-    ]
+    BUILTIN_AI_PRESETS
+        .iter()
+        .map(|&(id, name, _, prompt)| AiPromptPreset {
+            id: id.into(),
+            name: name.into(),
+            prompt: prompt.into(),
+        })
+        .collect()
+}
+
+fn upgrade_builtin_ai_prompts(settings: &mut AiSettings) {
+    for preset in &mut settings.prompt_presets {
+        if let Some(&(_, _, _, prompt)) =
+            BUILTIN_AI_PRESETS.iter().find(|&&(id, name, previous, _)| {
+                preset.id == id && preset.name == name && preset.prompt == previous
+            })
+        {
+            preset.prompt = prompt.into();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -913,6 +939,7 @@ pub fn parse(json: &str) -> Result<Config, String> {
     let mut config: Config = serde_json::from_value(migrated)
         .map_err(|err| trf!("配置文件内容错误：{err}", err = err))?;
     upgrade_legacy_edit_hotkeys(&mut config);
+    upgrade_builtin_ai_prompts(&mut config.ai);
     validate_ai_settings(&config.ai)?;
     for (action, keys) in default_hotkeys() {
         config.hotkeys.entry(action).or_insert(keys);
@@ -1196,6 +1223,24 @@ mod tests {
         invalid_save.ai.prompt_presets.clear();
         assert!(save_to(&path, &invalid_save).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn saved_builtin_ai_prompt_upgrades_without_replacing_custom_presets() {
+        let config = parse(
+            r#"{"ai":{"activePreset":"custom","promptPresets":[
+                {"id":"general","name":"通用终端助手","prompt":"你是终端中的通用助手。结合对话和提供的终端上下文回答问题，先给清晰结论，再给必要步骤。回复使用用户当前的语言。"},
+                {"id":"command","name":"命令编写","prompt":"保留我的命令说明"},
+                {"id":"custom","name":"自定义","prompt":"使用简短示例"}
+            ]}}"#,
+        )
+        .unwrap();
+        assert!(config.ai.prompt_presets[0].prompt.contains("当前环境"));
+        assert_eq!(config.ai.prompt_presets[1].prompt, "保留我的命令说明");
+        assert_eq!(config.ai.prompt_presets[2].prompt, "使用简短示例");
+        assert_eq!(config.ai.prompt_presets.len(), 3);
+        assert_eq!(config.ai.active_preset, "custom");
+        assert_eq!(config.ai.prompt_presets[0], default_ai_prompt_presets()[0]);
     }
 
     #[test]

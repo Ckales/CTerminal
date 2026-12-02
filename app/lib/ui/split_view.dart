@@ -6,15 +6,17 @@ import '../terminal/terminal_session.dart';
 import '../terminal/terminal_view.dart';
 import '../theme.dart';
 import 'sftp_panel.dart';
+import 'tab_split_drag.dart';
 import '../i18n.dart';
 
 /// 渲染一个终端标签页的分屏树
 class SplitView extends StatelessWidget {
-  const SplitView({super.key, required this.tab, required this.visible});
+  const SplitView({super.key, required this.tab, required this.visible, this.splitDrag});
 
   final TerminalTab tab;
   /// 标签页是否在前台（后台标签页也保持挂载，会话不中断）
   final bool visible;
+  final TabSplitDrag? splitDrag;
 
   @override
   Widget build(BuildContext context) {
@@ -29,7 +31,7 @@ class SplitView extends StatelessWidget {
     final focused = tab.focused == session;
     final app = AppScope.of(context);
     final ssh = session.profileType == 'ssh' && session.started && !session.exited;
-    return Container(
+    final child = Container(
       key: ObjectKey(session),
       decoration: BoxDecoration(
         border: multiple
@@ -75,6 +77,16 @@ class SplitView extends StatelessWidget {
             ),
           ),
       ])),
+    );
+    final drag = splitDrag;
+    if (drag == null) return child;
+    return TabSplitDropPane(
+      key: ObjectKey(session),
+      drag: drag,
+      tab: tab,
+      pane: session,
+      visible: visible,
+      child: child,
     );
   }
 

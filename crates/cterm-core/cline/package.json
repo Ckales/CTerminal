@@ -1,0 +1,10 @@
+{
+  "name": "cterminal-cline",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@cline/agents": "0.2.2",
+    "@cline/llms": "0.2.2"
+  }
+}

@@ -332,6 +332,36 @@ class AppState extends ChangeNotifier {
     _changed();
   }
 
+  /// Moves a terminal tab's existing pane tree beside [anchor] in [target].
+  /// The destination tab keeps its tab-level metadata; session objects and the
+  /// pane layouts themselves move without being closed or recreated.
+  bool moveTabToPane(
+    TerminalTab source,
+    TerminalTab target,
+    TerminalSession anchor,
+    SplitSide side,
+  ) {
+    if (identical(source, target) ||
+        !tabs.any((tab) => identical(tab, source)) ||
+        !tabs.any((tab) => identical(tab, target)) ||
+        !target.sessions.any((session) => identical(session, anchor)) ||
+        !source.sessions.any((session) => identical(session, source.focused)) ||
+        source.tree.root.parent != null) {
+      return false;
+    }
+
+    if (!target.tree.graft(anchor, source.tree.root, side)) return false;
+
+    target.focused = source.focused;
+    // The merged layout must be visible in full; neither tab's maximized view
+    // can represent the combined tree.
+    target.maximized = null;
+    tabs.removeWhere((tab) => identical(tab, source));
+    activeIndex = tabs.indexOf(target);
+    _changed();
+    return true;
+  }
+
   Future<void> reopenClosedTab() async {
     if (_closedTabs.isEmpty) return;
     final layout = _closedTabs.removeLast();

@@ -74,6 +74,7 @@ fn wire__crate__api__ai__ai_agent_stream_impl(
             let api_messages_json = <String>::sse_decode(&mut deserializer);
             let api_context = <String>::sse_decode(&mut deserializer);
             let api_terminal_id = <u32>::sse_decode(&mut deserializer);
+            let api_targets_json = <Option<String>>::sse_decode(&mut deserializer);
             let api_sink = <StreamSink<
                 crate::api::ai::AiChatEvent,
                 flutter_rust_bridge::for_generated::SseCodec,
@@ -88,6 +89,7 @@ fn wire__crate__api__ai__ai_agent_stream_impl(
                             api_messages_json,
                             api_context,
                             api_terminal_id,
+                            api_targets_json,
                             api_sink,
                         )
                         .await?;

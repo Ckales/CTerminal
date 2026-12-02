@@ -37,15 +37,23 @@ const _english = <String, String>{
   '执行结果未知': 'Execution outcome is unknown',
   '输出过长，已截断': 'Output was truncated because it was too long',
 
-  '终端已重启，请发送新消息开始对话': 'Terminal restarted. Send a new message to start a conversation.',
+  '终端已重启，请发送新消息开始对话':
+      'Terminal restarted. Send a new message to start a conversation.',
   '用户拒绝执行，未运行命令。': 'The user declined execution. No command was run.',
 
   '等待确认执行': 'Waiting for execution approval',
   '正在停止命令…': 'Stopping command…',
   '工具调用格式无效': 'Invalid tool call format',
+  '目标终端': 'Target terminals',
+  '选中当前分屏': 'Select all panes in this tab',
+  '暂无可用终端': 'No terminals are available',
+  '所选终端已关闭或重启，请重新选择目标终端': 'A selected terminal closed or restarted. Select the target terminals again.',
+  '工具请求的终端不在所选目标中': 'The requested terminal is outside the selected targets.',
+  '来源终端：{terminal}': 'Source terminal: {terminal}',
   '正在执行命令…': 'Running command…',
   '已拒绝执行': 'Execution declined',
-  '已达到本轮命令上限，请发送新消息继续': 'Command limit reached. Send a new message to continue.',
+  '已达到本轮命令上限，请发送新消息继续':
+      'Command limit reached. Send a new message to continue.',
   '停止命令': 'Stop command',
   '确认在「{terminal}」执行？': 'Run in “{terminal}”?',
   '请确认目标终端处于 shell 提示符。执行输出将发送给 AI 继续分析。': 'Confirm the target terminal is at a shell prompt. Command output will be sent to AI for analysis.',
@@ -55,23 +63,30 @@ const _english = <String, String>{
   '命令退出码：{code}': 'Command exit code: {code}',
 
   'Enter 发送 · Shift+Enter 换行 · 手动附加终端内容': 'Enter to send · Shift+Enter for a new line · Attach terminal context manually',
+  '添加图片': 'Add image',
+  '部分文件不是支持的图片或无法读取': 'Some files are unsupported images or could not be read',
+  '对话已切换，图片未添加': 'The conversation changed. Images were not attached.',
   '按当前预设重新生成': 'Regenerate with current preset',
   '保存后对后续请求生效；留空则采用上方预设内容。': 'Applies to subsequent requests after saving. Leave blank to use the preset instructions.',
   '已停止': 'Stopped',
-  'AI 没有返回文本，请检查模型或重试。': 'The AI returned no text. Check the model or try again.',
+  'AI 没有返回文本，请检查模型或重试。':
+      'The AI returned no text. Check the model or try again.',
   '连接已中断，回复尚未完成。': 'The connection ended before the reply was complete.',
   '正在生成…': 'Generating…',
   '重新生成': 'Regenerate',
   '停止生成': 'Stop generating',
   '对话预设': 'Conversation preset',
   '提示词预设': 'Prompt presets',
-  '预设定义助手的基础行为，和你在对话框中输入的问题分开保存。': 'Presets define the assistant behavior separately from your questions.',
+  '预设定义助手的基础行为，和你在对话框中输入的问题分开保存。':
+      'Presets define the assistant behavior separately from your questions.',
   '默认使用预设': 'Default preset',
-  '新对话使用此预设作为基础系统指令': 'New conversations use this preset as their base instructions',
+  '新对话使用此预设作为基础系统指令':
+      'New conversations use this preset as their base instructions',
   '预设名称': 'Preset name',
   '用于识别和选择这个预设': 'Name used to identify this preset',
   '预设内容': 'Preset instructions',
-  '作为基础系统指令，描述助手的职责和回答方式。': 'Base instructions describing the assistant role and response style.',
+  '作为基础系统指令，描述助手的职责和回答方式。':
+      'Base instructions describing the assistant role and response style.',
   '新建预设': 'New preset',
   '删除当前预设': 'Delete selected preset',
   '未命名预设': 'Untitled preset',
@@ -109,7 +124,8 @@ const _english = <String, String>{
   '描述你想完成的操作…': 'Describe what you want to do…',
   '仅发送输入和附加内容': 'Sends your message and attachments only',
   '从一句话开始': 'Start with a question',
-  '编写命令、解释报错，或一起分析终端输出。': 'Write commands, understand errors, or analyze terminal output.',
+  '编写命令、解释报错，或一起分析终端输出。':
+      'Write commands, understand errors, or analyze terminal output.',
   '帮我编写命令': 'Help me write a command',
   '解释这段报错': 'Explain this error',
   '分析命令输出': 'Analyze command output',
@@ -119,10 +135,12 @@ const _english = <String, String>{
   'AI 服务的 API 地址': 'Your AI service API base URL',
   '要使用的模型名称': 'The model to use',
   '模型名称': 'Model name',
-  '密钥安全保存在系统凭据存储中，不会写入配置文件': 'Stored securely in the system credential store, outside the config file',
+  '密钥安全保存在系统凭据存储中，不会写入配置文件':
+      'Stored securely in the system credential store, outside the config file',
   '留空表示保留已保存的密钥': 'Leave blank to keep the saved key',
   '密钥状态': 'API key status',
-  '只显示是否已设置，不会读取密钥内容': 'Shows whether a key is saved; its value is never displayed',
+  '只显示是否已设置，不会读取密钥内容':
+      'Shows whether a key is saved; its value is never displayed',
   '检查中…': 'Checking…',
   '已设置': 'Configured',
   '未设置': 'Not configured',
@@ -136,7 +154,8 @@ const _english = <String, String>{
   '终端': 'Terminal',
   '重命名标签页': 'Rename tab',
   '退出 CTerminal？': 'Quit CTerminal?',
-  '还有 {count} 个会话正在运行，退出后会全部结束。': 'There are {count} running sessions. Quitting will end all of them.',
+  '还有 {count} 个会话正在运行，退出后会全部结束。':
+      'There are {count} running sessions. Quitting will end all of them.',
   '退出': 'Quit',
   '粘贴多行内容？': 'Paste multiple lines?',
   '粘贴': 'Paste',
@@ -144,7 +163,8 @@ const _english = <String, String>{
   '{error}\n\n本次使用默认设置运行，原文件未被修改；修改设置时会先把原文件备份到同目录。': '{error}\n\nRunning with default settings this time. Your file was not modified; it will be backed up in the same folder before any settings change is saved.',
   '知道了': 'OK',
   '找不到配置': 'Profile not found',
-  '没有名为「{name}」的配置，已用默认配置打开。': 'There is no profile named "{name}". Opened the default profile instead.',
+  '没有名为「{name}」的配置，已用默认配置打开。':
+      'There is no profile named "{name}". Opened the default profile instead.',
   '设置…': 'Settings…',
   '选择配置…': 'Select profile…',
   '命令面板…': 'Command palette…',
@@ -220,7 +240,8 @@ const _english = <String, String>{
   '命令面板': 'Command palette',
   '新建串口连接': 'New serial connection',
   '切换到标签页 {n}': 'Switch to tab {n}',
-  '智能 Ctrl-C（有选区时复制，否则中断）': 'Smart Ctrl-C (copy selection, otherwise interrupt)',
+  '智能 Ctrl-C（有选区时复制，否则中断）':
+      'Smart Ctrl-C (copy selection, otherwise interrupt)',
   '复制当前路径': 'Copy current path',
   '同时输入到所有标签页': 'Type in all tabs',
   '切换到上一次的标签页': 'Toggle last tab',
@@ -241,8 +262,10 @@ const _english = <String, String>{
   '字体支持时（如 Fira Code、JetBrains Mono）把 -> != >= 等显示为一个字形': 'Render sequences like -> != >= as single glyphs when the font supports it (e.g. Fira Code, JetBrains Mono)',
   '输入法': 'Input method',
   '切换到 CTerminal 时使用英文输入法': 'Use English input when switching to CTerminal',
-  '每次切换到应用时选择已启用的英文输入法': 'Select an enabled English input source whenever you switch to the app',
-  '离开 CTerminal 时恢复之前的输入法': 'Restore the previous input source when leaving CTerminal',
+  '每次切换到应用时选择已启用的英文输入法':
+      'Select an enabled English input source whenever you switch to the app',
+  '离开 CTerminal 时恢复之前的输入法':
+      'Restore the previous input source when leaving CTerminal',
 
   // 终端视图
   '区分大小写': 'Match case',
@@ -259,7 +282,8 @@ const _english = <String, String>{
   '没有匹配项': 'No matches',
   '本地': 'Local',
   '未分组': 'Ungrouped',
-  '筛选配置，或输入 user@host:port 快速连接': 'Filter profiles, or type user@host:port to quick connect',
+  '筛选配置，或输入 user@host:port 快速连接':
+      'Filter profiles, or type user@host:port to quick connect',
   '管理配置和连接': 'Manage profiles & connections',
   '快速连接 {target}': 'Quick connect {target}',
   '最近使用': 'Recent',
@@ -327,7 +351,8 @@ const _english = <String, String>{
   'Telnet 连接': 'Telnet connection',
   '串口': 'Serial',
   '删除配置？': 'Delete profile?',
-  '将删除「{name}」，同时清除钥匙串里保存的密码。': 'This deletes "{name}" and the password saved for it in the keychain.',
+  '将删除「{name}」，同时清除钥匙串里保存的密码。':
+      'This deletes "{name}" and the password saved for it in the keychain.',
   '{name} 副本': '{name} copy',
   '筛选': 'Filter',
   '新建': 'New',
@@ -351,7 +376,8 @@ const _english = <String, String>{
   '保留标签页': 'Keep the tab',
   '自动重新连接': 'Reconnect automatically',
   '禁用动态标题': 'Disable dynamic title',
-  '标签页始终显示配置名，不跟随程序设置的标题': 'Always show the profile name instead of titles set by programs',
+  '标签页始终显示配置名，不跟随程序设置的标题':
+      'Always show the profile name instead of titles set by programs',
   '连接': 'Connection',
   '主机': 'Host',
   '端口': 'Port',
@@ -372,7 +398,8 @@ const _english = <String, String>{
   'ProxyCommand：经由此命令的输入输出连接，%h 主机、%p 端口、%r 用户；设置了跳板机时以跳板机为准': 'ProxyCommand: connect through this command\'s stdin/stdout. %h host, %p port, %r user. Ignored when a jump host is set',
   '认证': 'Authentication',
   '方式': 'Method',
-  '自动（agent → 私钥 → 键盘交互 → 密码）': 'Auto (agent → key → keyboard-interactive → password)',
+  '自动（agent → 私钥 → 键盘交互 → 密码）':
+      'Auto (agent → key → keyboard-interactive → password)',
   '密码': 'Password',
   '私钥': 'Private key',
   '键盘交互': 'Keyboard-interactive',
@@ -483,7 +510,8 @@ const _english = <String, String>{
   '首次连接时确认指纹，密钥变更时警告（强烈建议开启）': 'Confirm the fingerprint on first connect and warn when it changes (strongly recommended)',
   'known_hosts 文件': 'known_hosts file',
   '使用 ssh-agent': 'Use ssh-agent',
-  'macOS / Linux 读取 SSH_AUTH_SOCK，Windows 使用 OpenSSH Agent': 'Uses SSH_AUTH_SOCK on macOS / Linux and the OpenSSH agent on Windows',
+  'macOS / Linux 读取 SSH_AUTH_SOCK，Windows 使用 OpenSSH Agent':
+      'Uses SSH_AUTH_SOCK on macOS / Linux and the OpenSSH agent on Windows',
   '密码、口令不会写进这个文件，它们保存在系统钥匙串里。': 'Passwords and passphrases are never written to this file; they live in the system keychain.',
   '在访达中显示': 'Show in Finder',
   '在资源管理器中显示': 'Show in Explorer',
@@ -491,15 +519,18 @@ const _english = <String, String>{
   '打开日志目录': 'Open log folder',
   '重新加载': 'Reload',
   '恢复默认设置？': 'Reset settings?',
-  '所有设置会恢复默认值，已保存的配置（连接）会保留。': 'All settings return to defaults. Saved profiles (connections) are kept.',
+  '所有设置会恢复默认值，已保存的配置（连接）会保留。':
+      'All settings return to defaults. Saved profiles (connections) are kept.',
   '恢复': 'Reset',
   '恢复默认设置': 'Reset settings',
   '版本 {version}': 'Version {version}',
   '跨平台桌面终端。Flutter 绘制界面，Rust 负责终端内核与连接。': 'A cross-platform desktop terminal. Flutter draws the UI; Rust runs the terminal core and connections.',
   '开源许可：MIT': 'License: MIT',
   '终端内核 alacritty_terminal · SSH russh · PTY portable-pty · 串口 serialport · 钥匙串 keyring': 'Terminal core alacritty_terminal · SSH russh · PTY portable-pty · serial serialport · keychain keyring',
-  'macOS 钥匙串（钥匙串访问 → 登录 → 搜索 “CTerminal”）': 'the macOS keychain (Keychain Access → login → search "CTerminal")',
-  'Windows 凭据管理器（Windows 凭据 → “CTerminal”）': 'Windows Credential Manager (Windows Credentials → "CTerminal")',
+  'macOS 钥匙串（钥匙串访问 → 登录 → 搜索 “CTerminal”）':
+      'the macOS keychain (Keychain Access → login → search "CTerminal")',
+  'Windows 凭据管理器（Windows 凭据 → “CTerminal”）':
+      'Windows Credential Manager (Windows Credentials → "CTerminal")',
   'SSH 密码和私钥口令只保存在{store}。\n配置文件、日志、标签页恢复数据里都不会出现明文密码；界面层也读不到已保存的密码，只能覆盖或删除。': 'SSH passwords and key passphrases are stored only in {store}.\nThey never appear in the config file, logs or restored tab data, and the interface cannot read them back — only overwrite or delete them.',
   '已保存密码': 'Password saved',
   '未保存密码': 'No password saved',
@@ -513,7 +544,8 @@ const _english = <String, String>{
   '删除{kind}？': 'Delete {kind}?',
   '文件夹': 'folder',
   '文件': 'file',
-  '「{name}」及其中的全部内容会被删除，无法恢复。': '"{name}" and everything in it will be deleted. This cannot be undone.',
+  '「{name}」及其中的全部内容会被删除，无法恢复。':
+      '"{name}" and everything in it will be deleted. This cannot be undone.',
   '「{name}」会被删除，无法恢复。': '"{name}" will be deleted. This cannot be undone.',
   '上一级': 'Up',
   '刷新': 'Refresh',
@@ -524,16 +556,20 @@ const _english = <String, String>{
 
   // 欢迎页
   '欢迎使用 CTerminal': 'Welcome to CTerminal',
-  '先调几个常用设置，其余的随时可以在设置里改。': 'Pick a few common settings now; everything else is in Settings.',
+  '先调几个常用设置，其余的随时可以在设置里改。':
+      'Pick a few common settings now; everything else is in Settings.',
   '开始使用': 'Get started',
   '打开全部设置': 'Open all settings',
 
   // 新版本检查
-  '新版本 {version} 已发布，点击打开发布页': 'Version {version} is available. Click to open the release page',
+  '新版本 {version} 已发布，点击打开发布页':
+      'Version {version} is available. Click to open the release page',
   '自动检查更新': 'Check for updates automatically',
-  '启动时检查 GitHub 上的新版本，每天最多一次': 'Check GitHub for a new version on startup, at most once a day',
+  '启动时检查 GitHub 上的新版本，每天最多一次':
+      'Check GitHub for a new version on startup, at most once a day',
   '检查更新': 'Check for updates',
   '正在检查…': 'Checking…',
-  '发现新版本 {version}，点击打开发布页': 'Version {version} is available. Click to open the release page',
+  '发现新版本 {version}，点击打开发布页':
+      'Version {version} is available. Click to open the release page',
   '已是最新版本': 'You are on the latest version',
 };

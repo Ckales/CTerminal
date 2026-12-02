@@ -16,6 +16,7 @@ import 'settings/settings_page.dart';
 import 'ai_workspace.dart';
 import 'split_view.dart';
 import 'tab_bar.dart';
+import 'tab_split_drag.dart';
 import 'welcome_page.dart';
 import '../i18n.dart';
 
@@ -254,10 +255,24 @@ class _PlatformMenus extends StatelessWidget {
   }
 }
 
-class _Workspace extends StatelessWidget {
+class _Workspace extends StatefulWidget {
   const _Workspace({required this.colors});
 
   final AppColors colors;
+
+  @override
+  State<_Workspace> createState() => _WorkspaceState();
+}
+
+class _WorkspaceState extends State<_Workspace> {
+  final _splitDrag = TabSplitDrag();
+  AppColors get colors => widget.colors;
+
+  @override
+  void dispose() {
+    _splitDrag.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -276,7 +291,7 @@ class _Workspace extends StatelessWidget {
             child: TickerMode(
               enabled: tab == active,
               child: switch (tab) {
-                TerminalTab() => SplitView(tab: tab, visible: tab == active),
+                TerminalTab() => SplitView(tab: tab, visible: tab == active, splitDrag: _splitDrag),
                 SettingsTab() => SettingsPage(tab: tab),
                 WelcomeTab() => WelcomePage(tab: tab),
               },
@@ -285,7 +300,7 @@ class _Workspace extends StatelessWidget {
         ),
     ]));
 
-    final tabBar = AppTabBar(vertical: vertical);
+    final tabBar = AppTabBar(vertical: vertical, splitDrag: _splitDrag);
     Widget body;
     if (vertical) {
       body = Row(children: [

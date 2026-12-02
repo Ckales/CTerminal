@@ -42,18 +42,28 @@ pub async fn ai_chat_stream(
             return Err(error);
         }
     };
-    let result = cterm_core::ai::stream_chat(
+    let result = cterm_core::ai::stream_cline(
         request_id,
         &config.ai,
         &preset_id,
         &messages_json,
         &context,
-        |text| {
-            sink.add(AiChatEvent {
-                kind: "delta".into(),
-                text: text.to_owned(),
-            })
-            .is_ok()
+        false,
+        None,
+        |event| match event {
+            cterm_core::ai::ChatEvent::Delta(text) => sink
+                .add(AiChatEvent {
+                    kind: "delta".into(),
+                    text,
+                })
+                .is_ok(),
+            cterm_core::ai::ChatEvent::Status(text) => sink
+                .add(AiChatEvent {
+                    kind: "status".into(),
+                    text,
+                })
+                .is_ok(),
+            cterm_core::ai::ChatEvent::ToolCalls(_) => false,
         },
     )
     .await;
@@ -96,13 +106,14 @@ pub fn ai_chat(messages_json: String, context: String) -> Result<String, String>
     cterm_core::ai::chat(&config.ai, &messages_json, &context)
 }
 
-/// 工具模式始终绑定发起请求的终端 id，UI 只展示确认和传回结果。
+/// 工具模式以发起请求的终端作为对话锚点；可选目标列表限定命令提案范围。
 pub async fn ai_agent_stream(
     request_id: u32,
     preset_id: String,
     messages_json: String,
     context: String,
     terminal_id: u32,
+    targets_json: Option<String>,
     sink: StreamSink<AiChatEvent>,
 ) -> Result<(), String> {
     let config = match cterm_core::config::load() {
@@ -112,20 +123,55 @@ pub async fn ai_agent_stream(
             return Err(error);
         }
     };
-    let Some(session) = crate::api::terminal::session_by_id(terminal_id) else {
+    let Some(anchor) = crate::api::terminal::session_by_id(terminal_id) else {
         cterm_core::ai::discard_chat(request_id);
         return Err(cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"));
     };
-    let tools_enabled = session.ai_capability().is_some();
-    let result = cterm_core::ai::stream_chat_with_tools(
+    let explicit_targets = match targets_json
+        .as_deref()
+        .map(cterm_core::ai::parse_terminal_targets)
+        .transpose()
+    {
+        Ok(targets) => targets,
+        Err(error) => {
+            cterm_core::ai::discard_chat(request_id);
+            return Err(error);
+        }
+    };
+    let tools_enabled = if let Some(targets) = &explicit_targets {
+        for target in targets {
+            let Some(session) = crate::api::terminal::session_by_id(target.id) else {
+                cterm_core::ai::discard_chat(request_id);
+                return Err(cterm_core::i18n::tr("所选目标终端已关闭或不存在，请重新选择"));
+            };
+            if session.ai_capability().is_none() {
+                cterm_core::ai::discard_chat(request_id);
+                return Err(cterm_core::i18n::tr(
+                    "所选目标终端当前无法执行命令（尚未就绪或不支持此操作），请等待就绪或重新选择",
+                ));
+            }
+        }
+        true
+    } else {
+        anchor.ai_capability().is_some()
+    };
+    let normalized_targets = explicit_targets
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| cterm_core::i18n::tr("目标终端列表无效"))?;
+    drop(anchor);
+    let result = cterm_core::ai::stream_cline(
         request_id,
         &config.ai,
         &preset_id,
         &messages_json,
         &context,
         tools_enabled,
+        normalized_targets.as_deref(),
         |event| {
             let (kind, text) = match event {
+                cterm_core::ai::ChatEvent::Status(text) => ("status", text),
                 cterm_core::ai::ChatEvent::Delta(text) => ("delta", text),
                 cterm_core::ai::ChatEvent::ToolCalls(text) => ("tool_calls", text),
             };

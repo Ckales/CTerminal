@@ -73,6 +73,7 @@ class _FakeApi extends Fake implements RustLibApi {
     required String messagesJson,
     required String context,
     required int terminalId,
+    String? targetsJson,
   }) async* {
     yield ai.AiChatEvent(
       kind: 'tool_calls',

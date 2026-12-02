@@ -9,6 +9,7 @@ import 'dart:io';
 
 import 'package:cterminal/app_state.dart';
 import 'package:cterminal/i18n.dart';
+import 'package:cterminal/pane_tree.dart';
 import 'package:cterminal/src/rust/api/settings.dart' as rust;
 import 'package:cterminal/src/rust/api/terminal.dart';
 import 'package:cterminal/src/rust/frb_generated.dart';
@@ -16,6 +17,7 @@ import 'package:cterminal/terminal/terminal_session.dart';
 import 'package:cterminal/terminal/terminal_painter.dart';
 import 'package:cterminal/ui/app_shell.dart';
 import 'package:cterminal/ui/settings/profiles_page.dart';
+import 'package:cterminal/ui/tab_split_drag.dart';
 import 'package:cterminal/window_control.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -512,6 +514,59 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       app.dispose();
     });
+
+    for (final side in SplitSide.values) {
+      testWidgets('拖动已打开标签到 ${side.name} 边缘复用会话分屏', (tester) async {
+        final app = await boot(tester);
+        final targetTab = app.activeTab! as TerminalTab;
+        final target = targetTab.focused;
+        await press(tester, LogicalKeyboardKey.keyT, meta: true);
+        await waitFor(
+          tester,
+          () => app.tabs.length == 2 && app.activeSession?.started == true,
+          what: '第二个终端已启动',
+        );
+        final sourceTab = app.activeTab! as TerminalTab;
+        final source = sourceTab.focused;
+        final sourceId = source.id;
+        final targetId = target.id;
+        app.selectTab(0);
+        await tester.pumpAndSettle();
+
+        final rect = tester.getRect(find.byType(TabSplitDropPane));
+        final drop = switch (side) {
+          SplitSide.left => Offset(rect.left + 8, rect.center.dy),
+          SplitSide.right => Offset(rect.right - 8, rect.center.dy),
+          SplitSide.top => Offset(rect.center.dx, rect.top + 8),
+          SplitSide.bottom => Offset(rect.center.dx, rect.bottom - 8),
+        };
+        final start = tester.getCenter(find.text('2'));
+        final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await gesture.addPointer(location: start);
+        await gesture.down(start);
+        for (var step = 1; step <= 8; step++) {
+          await gesture.moveTo(Offset.lerp(start, drop, step / 8)!);
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(find.byKey(ValueKey('tab-split-preview-${side.name}')), findsOneWidget);
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(app.tabs, [targetTab]);
+        expect(app.activeSession, same(source));
+        expect(source.id, sourceId);
+        expect(target.id, targetId);
+        final tree = targetTab.tree.root as SplitNode<TerminalSession>;
+        final vertical = side == SplitSide.top || side == SplitSide.bottom;
+        final before = side == SplitSide.left || side == SplitSide.top;
+        expect(tree.vertical, vertical);
+        expect(targetTab.sessions, before ? [source, target] : [target, source]);
+        expect(find.byType(TabSplitDropPane), findsNWidgets(2));
+
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      });
+    }
 
     testWidgets('单击标签页立即切换，双击重命名', (tester) async {
       final app = await boot(tester);

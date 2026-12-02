@@ -8,14 +8,16 @@ import '../app_state.dart';
 import '../theme.dart';
 import '../window_control.dart';
 import 'profile_icons.dart';
+import 'tab_split_drag.dart';
 import 'update_button.dart';
 import '../i18n.dart';
 
 /// 标签栏：左侧留出红绿灯，横向标签独立滚动，右侧操作按钮固定
 class AppTabBar extends StatefulWidget {
-  const AppTabBar({super.key, required this.vertical});
+  const AppTabBar({super.key, required this.vertical, this.splitDrag});
 
   final bool vertical;
+  final TabSplitDrag? splitDrag;
 
   static const height = 38.0;
 
@@ -26,6 +28,62 @@ class AppTabBar extends StatefulWidget {
 class _AppTabBarState extends State<AppTabBar> {
   final _scrollController = ScrollController();
   ({String key, double start, double width, double viewport})? _revealTarget;
+  int? _dragPointer;
+  bool _droppedIntoPane = false;
+  bool _releasedOutsideBar = false;
+
+  Widget _trackPointer(Widget child) {
+    final drag = widget.splitDrag;
+    if (drag == null) return child;
+    return Listener(
+      onPointerDown: (event) {
+        if (event.buttons == kPrimaryButton) _dragPointer ??= event.pointer;
+      },
+      onPointerMove: (event) {
+        if (_dragPointer == event.pointer) drag.update(event.position);
+      },
+      onPointerUp: (event) {
+        if (_dragPointer != event.pointer) return;
+        drag.update(event.position);
+        final box = context.findRenderObject();
+        _releasedOutsideBar = box is RenderBox &&
+            !(Offset.zero & box.size).contains(box.globalToLocal(event.position));
+        _dragPointer = null;
+      },
+      onPointerCancel: (event) {
+        if (_dragPointer != event.pointer) return;
+        _dragPointer = null;
+        drag.cancel();
+      },
+      child: child,
+    );
+  }
+
+  void _startReorder(AppState app, int index) {
+    _droppedIntoPane = false;
+    _releasedOutsideBar = false;
+    widget.splitDrag?.start(app.tabs[index]);
+  }
+
+  void _endReorder(AppState app) {
+    final drop = widget.splitDrag?.finish();
+    if (drop == null) return;
+    _droppedIntoPane = true;
+    // Finish the framework's drag gesture before changing the list and pane tree.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      app.moveTabToPane(
+        drop.source,
+        drop.target.tab,
+        drop.target.pane,
+        drop.target.side,
+      );
+    });
+  }
+
+  void _reorderItem(AppState app, int from, int to) {
+    if (!_droppedIntoPane && !_releasedOutsideBar) app.moveTab(from, to);
+  }
 
   @override
   void dispose() {
@@ -47,7 +105,7 @@ class _AppTabBarState extends State<AppTabBar> {
 
     if (widget.vertical) {
       _revealTarget = null;
-      return Container(
+      return _trackPointer(Container(
         width: 200,
         color: colors.chrome,
         child: Column(children: [
@@ -56,7 +114,9 @@ class _AppTabBarState extends State<AppTabBar> {
             child: ReorderableListView.builder(
               buildDefaultDragHandles: false,
               itemCount: app.tabs.length,
-              onReorderItem: app.moveTab,
+              onReorderStart: (index) => _startReorder(app, index),
+              onReorderEnd: (_) => _endReorder(app),
+              onReorderItem: (from, to) => _reorderItem(app, from, to),
               itemBuilder: (context, index) => ReorderableDragStartListener(
                 key: ValueKey(app.tabs[index].key),
                 index: index,
@@ -66,11 +126,11 @@ class _AppTabBarState extends State<AppTabBar> {
           ),
           Row(children: [...buttons, const Spacer(), const UpdateButton(height: AppTabBar.height), _aiButton(app), _settingsButton(app)]),
         ]),
-      );
+      ));
     }
 
     final flexible = app.appearance['flexibleTabs'] == true;
-    return Container(
+    return _trackPointer(Container(
       height: AppTabBar.height,
       color: colors.chrome,
       child: Row(children: [
@@ -133,7 +193,9 @@ class _AppTabBarState extends State<AppTabBar> {
                 buildDefaultDragHandles: false,
                 itemCount: count,
                 itemExtentBuilder: (index, dimensions) => app.tabs[index].pinned ? _pinnedWidth : width,
-                onReorderItem: app.moveTab,
+                onReorderStart: (index) => _startReorder(app, index),
+                onReorderEnd: (_) => _endReorder(app),
+                onReorderItem: (from, to) => _reorderItem(app, from, to),
                 footer: _DragArea(child: SizedBox(width: (constraints.maxWidth - contentWidth).clamp(0.0, double.infinity), height: AppTabBar.height)),
                 proxyDecorator: (child, index, animation) => Material(color: Colors.transparent, child: child),
                 itemBuilder: (context, index) => ReorderableDragStartListener(
@@ -153,7 +215,7 @@ class _AppTabBarState extends State<AppTabBar> {
           child: SizedBox(width: 4 + _ChromeButton.width / 2, height: AppTabBar.height),
         ),
       ]),
-    );
+    ));
   }
 
   static const _pinnedWidth = 52.0;

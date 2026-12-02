@@ -41,7 +41,7 @@ class _FakeApi extends Fake implements RustLibApi {
 void main() {
   setUpAll(() => RustLib.initMock(api: _FakeApi()));
 
-  testWidgets('拖动只调整 dock 尺寸并保留草稿和另一方向尺寸', (tester) async {
+  testWidgets('独立调整输入框和 dock 尺寸并保留草稿', (tester) async {
     final app = AppState(
       config: {
         'hotkeys': <String, dynamic>{},
@@ -76,11 +76,20 @@ void main() {
     final panel = find.byKey(const ValueKey('ai-dock-panel'));
     final handle = find.byKey(const ValueKey('ai-dock-resize-handle'));
     expect(tester.getSize(panel).width, 380);
-    await tester.enterText(
-      find.byKey(const ValueKey('ai-input')),
-      'keep draft',
-    );
+    final input = find.byKey(const ValueKey('ai-input'));
+    final inputHandle = find.byKey(const ValueKey('ai-input-resize-handle'));
+    final initialInputHeight = tester.getSize(input).height;
+    expect(initialInputHeight, greaterThanOrEqualTo(72));
+    await tester.enterText(input, 'keep draft');
     await tester.pump();
+
+    await tester.drag(inputHandle, const Offset(0, -60));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(input).height, closeTo(initialInputHeight + 60, 1));
+    await tester.drag(inputHandle, const Offset(0, 30));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(input).height, closeTo(initialInputHeight + 30, 1));
+    expect(tester.getSize(panel).width, 380);
 
     final drag = await tester.startGesture(tester.getCenter(handle));
     await drag.moveBy(const Offset(-30, 0));
@@ -109,6 +118,21 @@ void main() {
     app.notifyListeners();
     await tester.pumpAndSettle();
     expect(tester.getSize(panel).height, 310);
+    await tester.drag(inputHandle, const Offset(0, -400));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final cappedHeight = tester.getSize(input).height;
+    expect(cappedHeight, lessThan(310));
+    await tester.drag(inputHandle, const Offset(0, 30));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(input).height, closeTo(cappedHeight - 30, 1));
+
+    await tester.binding.setSurfaceSize(const Size(480, 320));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(input).height, greaterThan(0));
+    await tester.binding.setSurfaceSize(const Size(900, 700));
+    await tester.pumpAndSettle();
 
     await tester.drag(handle, const Offset(0, -70));
     await tester.pumpAndSettle();
