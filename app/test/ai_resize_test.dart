@@ -75,7 +75,13 @@ void main() {
 
     final panel = find.byKey(const ValueKey('ai-dock-panel'));
     final handle = find.byKey(const ValueKey('ai-dock-resize-handle'));
+    final close = find.byWidgetPredicate(
+      (widget) => widget is IconButton && widget.tooltip == '关闭',
+    );
+    double headerRightInset() =>
+        tester.getTopRight(panel).dx - tester.getTopRight(close).dx;
     expect(tester.getSize(panel).width, 380);
+    expect(headerRightInset(), 4);
     final input = find.byKey(const ValueKey('ai-input'));
     final inputHandle = find.byKey(const ValueKey('ai-input-resize-handle'));
     final initialInputHeight = tester.getSize(input).height;
@@ -97,6 +103,7 @@ void main() {
     await drag.up();
     await tester.pumpAndSettle();
     expect(tester.getSize(panel).width, 460);
+    expect(headerRightInset(), 4);
     expect(
       tester
           .widget<TextField>(find.byKey(const ValueKey('ai-input')))
@@ -118,6 +125,7 @@ void main() {
     app.notifyListeners();
     await tester.pumpAndSettle();
     expect(tester.getSize(panel).height, 310);
+    expect(headerRightInset(), 4);
     await tester.drag(inputHandle, const Offset(0, -400));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

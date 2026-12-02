@@ -35,8 +35,15 @@ pub(crate) fn shell_command(command: &str, token: &str) -> Result<Vec<u8>, Strin
     }
 
     let quoted = command.replace('\'', "'\\''");
+    // Keep pager overrides scoped to eval in the current shell. Native zsh uses
+    // `builtin` to reach eval; POSIX command suppresses eval's persistent assignments.
     let line = format!(
-        "printf '\\033]777;cterm;begin;{token}\\007'; eval '{quoted}'; __cterm_ai_status=$?; printf '\\033]777;cterm;end;{token};%s\\007' \"$__cterm_ai_status\"\r"
+        "printf '\\033]777;cterm;begin;{token}\\007'; \
+         __cterm_ai_eval=command; \
+         if [ -n \"${{ZSH_VERSION-}}\" ] && [[ ! -o POSIX_BUILTINS ]]; then __cterm_ai_eval=builtin; fi; \
+         GIT_PAGER=cat PAGER=cat \"$__cterm_ai_eval\" eval 'export GIT_PAGER PAGER; {quoted}'; \
+         __cterm_ai_status=$?; unset __cterm_ai_eval; \
+         printf '\\033]777;cterm;end;{token};%s\\007' \"$__cterm_ai_status\"\r"
     );
     Ok(line.into_bytes())
 }
@@ -119,6 +126,10 @@ impl MarkerCapture {
 
     pub(crate) fn finished(&self) -> bool {
         self.finished
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started
     }
 
     pub(crate) fn exit_code(&self) -> Option<i32> {
@@ -228,13 +239,66 @@ mod tests {
     fn shell_command_quotes_eval_and_brackets_with_status() {
         let command =
             String::from_utf8(shell_command("printf '%s' 'a b'", "abc").unwrap()).unwrap();
-        assert!(command.contains("eval 'printf "));
+        assert!(command.contains("eval 'export GIT_PAGER PAGER; printf "));
         assert!(command.contains("%s"));
         assert!(command.contains("a b"));
-        assert!(command.starts_with("printf '\\033]777;cterm;begin;abc\\007'; eval "));
+        assert!(command.starts_with("printf '\\033]777;cterm;begin;abc\\007'; "));
         assert!(
             command.ends_with("printf '\\033]777;cterm;end;abc;%s\\007' \"$__cterm_ai_status\"\r")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ai_command_scopes_pager_settings_to_the_invocation() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let command = r#"/bin/sh -c 'printf "pager=%s/%s\n" "$GIT_PAGER" "$PAGER"'; cd /tmp; result=kept; false"#;
+        let wrapper = String::from_utf8(shell_command(command, "scope").unwrap()).unwrap();
+        let wrapper = wrapper.trim_end_matches('\r');
+        for (shell, flags) in [
+            ("/bin/sh", &[][..]),
+            ("/bin/dash", &[][..]),
+            ("/bin/bash", &[][..]),
+            ("/bin/zsh", &[][..]),
+            ("/bin/zsh", &["--emulate", "sh"][..]),
+        ] {
+            if !Path::new(shell).is_file() {
+                continue;
+            }
+            let script = format!(
+                "unset GIT_PAGER PAGER; export GIT_PAGER=configured; PAGER=shell-only; {wrapper}\n\
+                 printf '\\nrestored=%s/%s,%s,%s\\n' \"$GIT_PAGER\" \"$PAGER\" \"$result\" \"$PWD\"; \
+                 /bin/sh -c 'printf \"exported=%s/%s\\n\" \"$GIT_PAGER\" \"${{PAGER-unset}}\"'"
+            );
+            let output = Command::new(shell)
+                .args(flags)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{shell} {flags:?}: {:?}", output);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let mut capture = MarkerCapture::new("scope");
+            assert!(
+                capture.feed(stdout.as_bytes()),
+                "{shell} {flags:?}: {stdout:?}"
+            );
+            assert_eq!(
+                capture.output_text(),
+                "pager=cat/cat\n",
+                "{shell} {flags:?}"
+            );
+            assert_eq!(capture.exit_code(), Some(1));
+            assert!(
+                stdout.contains("restored=configured/shell-only,kept,/tmp\n"),
+                "{shell} {flags:?}: {stdout:?}"
+            );
+            assert!(
+                stdout.contains("exported=configured/unset\n"),
+                "{shell} {flags:?}: {stdout:?}"
+            );
+        }
     }
 
     #[test]

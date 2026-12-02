@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -305,7 +304,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   @override
   void updateEditingValueWithDeltas(List<TextEditingDelta> deltas) {
     var composing = '';
-    final commit = <int>[];
+    final commit = StringBuffer();
     for (final delta in deltas) {
       final next = delta.apply(TextEditingValue(text: delta.oldText));
       if (delta.composing.isValid && !delta.composing.isCollapsed) {
@@ -316,33 +315,24 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
       composing = '';
       switch (delta) {
         case TextEditingDeltaInsertion():
-          commit.addAll(utf8.encode(delta.textInserted));
+          commit.write(delta.textInserted);
         case TextEditingDeltaReplacement():
           // 不在组合输入中的替换（如长按选重音字母）改的是已经发出去的字符，先退格删掉
           if (!_wasComposing) {
             final replaced = delta.replacedRange.textInside(delta.oldText).runes.length;
-            commit.addAll(List.filled(replaced, 0x7f));
+            commit.write('\x7f' * replaced);
           }
-          commit.addAll(utf8.encode(delta.replacementText));
+          commit.write(delta.replacementText);
         default:
           break;
       }
       _wasComposing = false;
     }
     setState(() => _composing = composing);
-    if (commit.isNotEmpty) _sendBytes(commit);
+    if (commit.isNotEmpty) _sendText(commit.toString());
     if (composing.isEmpty) {
       _editing = TextEditingValue.empty;
       _input?.setEditingState(_editing);
-    }
-  }
-
-  void _sendBytes(List<int> bytes) {
-    final app = AppScope.read(context);
-    _pickedSuggestion = null;
-    _restartBlink();
-    for (final target in app.inputTargets()) {
-      termInput(id: target.id, data: bytes);
     }
   }
 

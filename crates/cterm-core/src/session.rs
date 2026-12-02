@@ -195,6 +195,12 @@ struct AiExecution {
     detached: bool,
 }
 
+enum InputSource {
+    Direct,
+    Bytes,
+    Keyboard,
+}
+
 impl Session {
     /// 创建会话，返回会话本身和给连接层的输出通道。
     /// 连接层建好后调用 `attach` 挂上 Transport。
@@ -475,35 +481,37 @@ impl Session {
 
     pub fn write(&self, data: &[u8]) {
         let _gate = self.ai_write_gate.lock().unwrap();
-        self.write_with_gate(data, false);
+        self.write_with_gate(data, InputSource::Direct);
     }
 
-    fn write_with_gate(&self, data: &[u8], user_input: bool) {
+    fn write_with_gate(&self, data: &[u8], source: InputSource) {
+        // ZMODEM owns the connection during a transfer, including cancellation.
+        if self.zmodem_active.load(Ordering::Acquire) {
+            if data.contains(&0x03) {
+                let _ = self.zmodem_control.send(zmodem::Control::Cancel);
+            }
+            return;
+        }
         let execution = self.ai_execution.lock().unwrap();
         let running = execution.as_ref().filter(|active| !active.done);
         let waiting = running.is_some_and(|active| !active.detached);
+        let keyboard_can_reach_command = matches!(source, InputSource::Keyboard)
+            && running.is_some_and(|active| active.capture.started());
         let track_command = running.is_none();
         drop(execution);
-        if waiting {
+        if waiting && !keyboard_can_reach_command {
             if data == [0x03] {
                 let _ = self.write_transport(data);
             }
             return;
         }
-        if user_input {
+        if !matches!(source, InputSource::Direct) {
             if self.scroll_on_input {
                 self.scroll_to_bottom_if_needed();
             }
             if track_command {
                 self.track_command(data);
             }
-        }
-        // ZMODEM 传输期间键盘、鼠标、粘贴都不能进线路（会破坏协议）；Ctrl-C 取消传输
-        if self.zmodem_active.load(Ordering::Acquire) {
-            if data.contains(&0x03) {
-                let _ = self.zmodem_control.send(zmodem::Control::Cancel);
-            }
-            return;
         }
         let _ = self.write_transport(data);
     }
@@ -529,7 +537,7 @@ impl Session {
     /// 用户输入：输入前滚回底部
     pub fn input(&self, data: &[u8]) {
         let _gate = self.ai_write_gate.lock().unwrap();
-        self.write_with_gate(data, true);
+        self.write_with_gate(data, InputSource::Bytes);
     }
 
     /// 第一次按键记下命令起点；回车时把起点到行尾的文字记进历史。
@@ -652,7 +660,8 @@ impl Session {
         let mode = *self.term.lock().mode();
         match input::encode_key(key, mode) {
             Some(bytes) => {
-                self.input(&bytes);
+                let _gate = self.ai_write_gate.lock().unwrap();
+                self.write_with_gate(&bytes, InputSource::Keyboard);
                 true
             }
             None => false,
@@ -1536,6 +1545,36 @@ mod tests {
         assert!(session
             .ai_execute_with_timeout("next", "pwd", Duration::ZERO)
             .is_ok());
+    }
+
+    #[test]
+    fn keyboard_can_exit_a_pager_while_ai_waits_on_the_main_screen() {
+        let harness = Harness::new();
+        let session = &harness.session;
+        *session.ai_execution.lock().unwrap() = Some(AiExecution {
+            call_id: "pager".into(),
+            capture: crate::ai_terminal::MarkerCapture::new("pager"),
+            done: false,
+            detached: false,
+        });
+        let quit = KeyInput {
+            text: "q".into(),
+            ..Default::default()
+        };
+        session.key(&quit);
+        assert!(harness.take_written().is_empty());
+
+        harness.feed("\x1b]777;cterm;begin;pager\x07file contents\r\n(END)");
+        assert!(session.ai_send_input("q").is_err());
+        session.paste("q");
+        assert!(harness.take_written().is_empty());
+        assert!(session.key(&quit));
+        assert_eq!(harness.take_written(), b"q");
+
+        session.zmodem_active.store(true, Ordering::Release);
+        session.key(&quit);
+        session.input(&[0x03]);
+        assert!(harness.take_written().is_empty());
     }
 
     #[test]

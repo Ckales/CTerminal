@@ -32,6 +32,7 @@ class _Conversation {
   String context = '';
   String? error;
   bool pending = false;
+  final responseTimer = Stopwatch();
   String partial = '';
   String status = '';
   String? presetId;
@@ -449,11 +450,16 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.requestId = null;
       chat.subscription = null;
       if (kind != 'done') _discardPendingTool(chat);
+      if (kind != 'done' || chat.toolCall == null) chat.responseTimer.stop();
       if (kind == 'done' && chat.toolCall != null) {
         chat.partial = '';
         chat.status = tr('等待确认执行');
       } else if (kind == 'done' && chat.partial.trim().isNotEmpty) {
-        chat.messages.add({'role': 'assistant', 'content': chat.partial});
+        chat.messages.add({
+          'role': 'assistant',
+          'content': chat.partial,
+          'elapsedMs': chat.responseTimer.elapsedMilliseconds,
+        });
         chat.partial = '';
         chat.status = text;
       } else if (kind == 'cancelled') {
@@ -491,6 +497,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.requestId = null;
       chat.subscription = null;
       chat.pending = false;
+      chat.responseTimer.stop();
       _discardPendingTool(chat);
       chat.status = tr('已停止');
     });
@@ -582,6 +589,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           : '${session.title} · #${session.id}';
       chat.requestPreset = chat.presetId ?? defaultPreset;
       chat.requestContext = chat.context;
+      chat.responseTimer
+        ..reset()
+        ..start();
     });
     _startStream(chat);
   }
@@ -595,7 +605,10 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         ? live.where((target) => selected.contains(target.id)).toList()
         : (needsTargetList ? live : null);
     if (selected != null && targets!.length != selected.length) {
-      _changed(() => chat.error = _targetsChangedError());
+      _changed(() {
+        chat.responseTimer.stop();
+        chat.error = _targetsChangedError();
+      });
       return;
     }
     _changed(() {
@@ -606,19 +619,26 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.requestTargets = targets;
     });
     try {
+      final messagesJson = jsonEncode([
+        for (final message in chat.messages)
+          if (message.containsKey('elapsedMs'))
+            Map<String, dynamic>.of(message)..remove('elapsedMs')
+          else
+            message,
+      ]);
       final id = ai.aiChatPrepare();
       chat.requestId = id;
       final stream = chat.terminalId == null && targets == null
           ? ai.aiChatStream(
               requestId: id,
               presetId: chat.requestPreset,
-              messagesJson: jsonEncode(chat.messages),
+              messagesJson: messagesJson,
               context: chat.requestContext,
             )
           : ai.aiAgentStream(
               requestId: id,
               presetId: chat.requestPreset,
-              messagesJson: jsonEncode(chat.messages),
+              messagesJson: messagesJson,
               context: chat.requestContext,
               terminalId: chat.terminalId ?? targets!.first.id,
               targetsJson: targets == null
@@ -689,6 +709,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       _changed(() {
         chat.requestId = null;
         chat.pending = false;
+        chat.responseTimer.stop();
         chat.error = '$error';
       });
     }
@@ -843,7 +864,10 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           .map(Map<String, dynamic>.of)
           .toList();
       chat.status = '';
-      if (targetClosed) chat.error = _targetsChangedError();
+      if (targetClosed) {
+        chat.responseTimer.stop();
+        chat.error = _targetsChangedError();
+      }
     });
     if (targetClosed) return;
     if (chat.queuedMessages.isNotEmpty) {
@@ -1277,7 +1301,7 @@ class _AiPanelState extends State<_AiPanel> {
                     color: colors.accent,
                   ),
                   const SizedBox(width: 8),
-                  Flexible(
+                  Expanded(
                     child: Text(
                       tr('AI 助手'),
                       overflow: TextOverflow.ellipsis,
@@ -1288,7 +1312,6 @@ class _AiPanelState extends State<_AiPanel> {
                       ),
                     ),
                   ),
-                  const Spacer(),
                   _button(
                     Icons.device_hub_outlined,
                     tr('目标终端'),
@@ -1465,6 +1488,23 @@ class _AiPanelState extends State<_AiPanel> {
 
   Widget _transcript(_Conversation chat, bool configured) {
     final colors = AppTheme.of(context);
+    final canRegenerate = !chat.pending &&
+        !chat.executing &&
+        chat.toolCall == null &&
+        chat.error == null &&
+        chat.requestMessages != null;
+    final regenerate = canRegenerate
+        ? TextButton.icon(
+            onPressed: widget.onRetry,
+            icon: const Icon(Icons.refresh, size: 14),
+            label: Text(tr('重新生成')),
+          )
+        : null;
+    final lastMessage = chat.messages.lastOrNull;
+    final regenerateOnLastMessage =
+        chat.partial.isEmpty &&
+        lastMessage?['role'] == 'assistant' &&
+        lastMessage?['tool_calls'] == null;
     return chat.messages.isEmpty && chat.queuedMessages.isEmpty
         ? _empty(configured)
         : NotificationListener<UserScrollNotification>(
@@ -1477,7 +1517,14 @@ class _AiPanelState extends State<_AiPanel> {
               padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
               children: [
                 for (final message in chat.messages)
-                  _Message(key: ObjectKey(message), message: message),
+                  _Message(
+                    key: ObjectKey(message),
+                    message: message,
+                    trailingAction:
+                        regenerateOnLastMessage && identical(message, lastMessage)
+                        ? regenerate
+                        : null,
+                  ),
                 if (chat.toolCall != null && !chat.pending) _approvalCard(chat),
                 if (chat.executing)
                   Padding(
@@ -1511,6 +1558,8 @@ class _AiPanelState extends State<_AiPanel> {
                   _Message(
                     key: ObjectKey(chat),
                     message: {'role': 'assistant', 'content': chat.partial},
+                    streaming: chat.pending,
+                    trailingAction: regenerate,
                   ),
                 if (chat.status.isNotEmpty && !chat.executing && !chat.pending)
                   Padding(
@@ -1578,18 +1627,12 @@ class _AiPanelState extends State<_AiPanel> {
                   for (final message in chat.queuedMessages)
                     _Message(key: ObjectKey(message), message: message),
                 ],
-                if (!chat.pending &&
-                    !chat.executing &&
-                    chat.toolCall == null &&
-                    chat.error == null &&
-                    chat.requestMessages != null)
+                if (regenerate != null &&
+                    !regenerateOnLastMessage &&
+                    chat.partial.isEmpty)
                   Align(
                     alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      onPressed: widget.onRetry,
-                      icon: const Icon(Icons.refresh, size: 14),
-                      label: Text(tr('重新生成')),
-                    ),
+                    child: regenerate,
                   ),
               ],
             ),
@@ -2112,8 +2155,15 @@ class _AiPanelState extends State<_AiPanel> {
 }
 
 class _Message extends StatefulWidget {
-  const _Message({super.key, required this.message});
+  const _Message({
+    super.key,
+    required this.message,
+    this.streaming = false,
+    this.trailingAction,
+  });
   final Map<String, dynamic> message;
+  final bool streaming;
+  final Widget? trailingAction;
 
   @override
   State<_Message> createState() => _MessageState();
@@ -2121,6 +2171,14 @@ class _Message extends StatefulWidget {
 
 class _MessageState extends State<_Message> {
   final _selection = _MessageSelectionDelegate();
+
+  Future<void> _copyText(String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(tr('已复制'))));
+    }
+  }
 
   @override
   void dispose() {
@@ -2136,7 +2194,10 @@ class _MessageState extends State<_Message> {
     if (message['role'] == 'tool') {
       return _toolResult(context);
     }
-    var content = message['content'] as String? ?? '';
+    final reply = message['content'] as String? ?? '';
+    final canCopy = !user && !widget.streaming && reply.trim().isNotEmpty;
+    final elapsedMs = message['elapsedMs'];
+    var content = reply;
     if (message['tool_calls'] is List) {
       final function = _toolFunction(message);
       final args = jsonDecode(function['arguments'] as String) as Map;
@@ -2225,6 +2286,34 @@ class _MessageState extends State<_Message> {
                           ),
                         ),
                       ),
+                ],
+              ),
+            ),
+          if (widget.trailingAction != null || canCopy || elapsedMs is int)
+            SelectionContainer.disabled(
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 4,
+                children: [
+                  ?widget.trailingAction,
+                  if (canCopy)
+                    TextButton.icon(
+                      onPressed: () => _copyText(reply),
+                      icon: const Icon(Icons.copy, size: 14),
+                      label: Text(tr('复制输出')),
+                    ),
+                  if (elapsedMs is int)
+                    Text(
+                      elapsedMs < 60000
+                          ? tr('处理耗时 {seconds} 秒', {
+                              'seconds': (elapsedMs / 1000).toStringAsFixed(1),
+                            })
+                          : tr('处理耗时 {minutes} 分 {seconds} 秒', {
+                              'minutes': elapsedMs ~/ 60000,
+                              'seconds': elapsedMs ~/ 1000 % 60,
+                            }),
+                      style: TextStyle(color: colors.textDim, fontSize: 11),
+                    ),
                 ],
               ),
             ),
@@ -2329,13 +2418,7 @@ class _MessageState extends State<_Message> {
                 Icon(Icons.code, size: 13, color: colors.textDim),
                 const Spacer(),
                 TextButton.icon(
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: code));
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context)
-                          .showSnackBar(SnackBar(content: Text(tr('已复制'))));
-                    }
-                  },
+                  onPressed: () => _copyText(code),
                   icon: const Icon(Icons.copy, size: 12),
                   label: Text(tr('复制'), style: const TextStyle(fontSize: 10)),
                 ),

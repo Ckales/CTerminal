@@ -123,7 +123,15 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                         }
                     }
                 }
-                resumed.push(json!({"role": "assistant", "content": text}));
+                let mut message = json!({"role": "assistant", "content": text});
+                if let Some(elapsed_ms) = object
+                    .get("elapsedMs")
+                    .and_then(Value::as_i64)
+                    .filter(|elapsed_ms| *elapsed_ms >= 0)
+                {
+                    message["elapsedMs"] = json!(elapsed_ms);
+                }
+                resumed.push(message);
             }
             "tool" => {
                 let raw = object
@@ -517,6 +525,16 @@ mod tests {
             resume(r#"[{"role":"assistant","content":"","images":["data:image/png;base64,YQ=="]}]"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn history_resume_keeps_recorded_response_duration() {
+        let messages = json!([
+            {"role": "assistant", "content": "Previous reply"},
+            {"role": "assistant", "content": "Timed reply", "elapsedMs": 1234}
+        ]);
+        let resumed = resume(&messages.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&resumed).unwrap(), messages);
     }
 
     #[test]

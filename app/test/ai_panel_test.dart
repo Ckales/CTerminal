@@ -348,6 +348,18 @@ void main() {
   }
 
   testWidgets('消息和草稿保存到本地，重建后可从历史恢复并独立续聊', (tester) async {
+    const answer = 'saved **answer**';
+    String? clipboard;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
     final app = await mountWorkspace(tester);
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),
@@ -357,10 +369,18 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     api.chats.single.events.add(
-      const ai.AiChatEvent(kind: 'delta', text: 'saved answer'),
+      const ai.AiChatEvent(kind: 'delta', text: answer),
     );
+    await tester.pump();
+    expect(find.text('复制输出'), findsNothing);
     api.chats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('重新生成'), findsOneWidget);
+    expect(find.textContaining('处理耗时'), findsOneWidget);
+    await tester.tap(find.text('复制输出'));
+    await tester.pump();
+    expect(clipboard, answer);
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),
       'next draft',
@@ -369,7 +389,7 @@ void main() {
     final stored = jsonDecode(api.history) as List;
     expect(stored.single['messages'], [
       {'role': 'user', 'content': 'saved question'},
-      {'role': 'assistant', 'content': 'saved answer'},
+      {'role': 'assistant', 'content': answer, 'elapsedMs': isA<int>()},
     ]);
     expect(stored.single['draft'], 'next draft');
     expect(stored.single.containsKey('terminalId'), isFalse);
@@ -384,7 +404,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('saved question'));
     await tester.pumpAndSettle();
-    expect(find.text('saved answer'), findsOneWidget);
+    expect(find.text('saved answer', findRichText: true), findsOneWidget);
+    expect(find.text('复制输出'), findsOneWidget);
+    expect(find.textContaining('处理耗时'), findsOneWidget);
     expect(
       tester
           .widget<TextField>(find.byKey(const ValueKey('ai-input')))
@@ -399,7 +421,7 @@ void main() {
     expect(api.agentChats.single.terminalId, reopened.activeSession!.id);
     expect(
       jsonDecode(api.agentChats.single.messages),
-      contains(equals({'role': 'assistant', 'content': 'saved answer'})),
+      contains(equals({'role': 'assistant', 'content': answer})),
     );
     reopened.dispose();
   });
