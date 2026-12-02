@@ -6,7 +6,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show MatrixUtils, SelectedContent;
+import 'package:flutter/rendering.dart'
+    show MatrixUtils, ScrollDirection, SelectedContent;
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
@@ -1103,6 +1104,8 @@ class _AiPanelState extends State<_AiPanel> {
   final _focus = FocusNode();
   final _scroll = ScrollController();
   late final _pasteAction = _AiPasteAction(_pasteClipboardImage);
+  Timer? _copyTipTimer;
+  String? _aiInputSource;
   bool _followOutput = true;
   double _inputHeight = 88;
 
@@ -1111,10 +1114,17 @@ class _AiPanelState extends State<_AiPanel> {
     super.initState();
     _app = AppScope.read(context);
     _app.aiInputFocus = _focus;
+    _focus.addListener(_syncInputSource);
     _input.text = widget.chat.draft;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focus.requestFocus();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncInputSource();
   }
 
   @override
@@ -1134,9 +1144,7 @@ class _AiPanelState extends State<_AiPanel> {
     if (oldWidget.chat != widget.chat) _followOutput = true;
     if (_followOutput) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scroll.hasClients) {
-          _scroll.jumpTo(_scroll.position.maxScrollExtent);
-        }
+        if (mounted && _followOutput) _scrollToLatest();
       });
     }
   }
@@ -1144,10 +1152,41 @@ class _AiPanelState extends State<_AiPanel> {
   @override
   void dispose() {
     if (_app.aiInputFocus == _focus) _app.aiInputFocus = null;
+    _focus.removeListener(_syncInputSource);
+    if (_aiInputSource != null) WindowControl.setAiInputSource(null);
+    _copyTipTimer?.cancel();
     _input.dispose();
     _focus.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _syncInputSource() {
+    final language = (_app.config['ai'] as Map?)?['inputSource'] as String?;
+    final next = _focus.hasFocus && language != 'current' ? language : null;
+    if (_aiInputSource == next) return;
+    _aiInputSource = next;
+    WindowControl.setAiInputSource(next);
+  }
+
+  void _send() {
+    _followOutput = true;
+    widget.onSend();
+  }
+
+  void _scrollToLatest() {
+    if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+  }
+
+  Future<void> _copyText(String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _copyTipTimer?.cancel();
+    setState(() {
+      _copyTipTimer = Timer(const Duration(milliseconds: 1500), () {
+        setState(() => _copyTipTimer = null);
+      });
+    });
   }
 
   void _attach() {
@@ -1242,7 +1281,7 @@ class _AiPanelState extends State<_AiPanel> {
     final configured =
         (config['baseUrl'] as String? ?? '').isNotEmpty &&
         (config['model'] as String? ?? '').isNotEmpty;
-    return Focus(
+    final panel = Focus(
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.escape) {
@@ -1260,6 +1299,9 @@ class _AiPanelState extends State<_AiPanel> {
             return KeyEventResult.ignored;
           }
           if (HardwareKeyboard.instance.isShiftPressed) {
+            final editable = _focus.context
+                ?.findAncestorStateOfType<EditableTextState>();
+            if (editable == null) return KeyEventResult.ignored;
             final value = _input.value;
             final selection = value.selection;
             final start = selection.isValid
@@ -1267,16 +1309,17 @@ class _AiPanelState extends State<_AiPanel> {
                 : value.text.length;
             final end = selection.isValid ? selection.end : value.text.length;
             final text = value.text.replaceRange(start, end, '\n');
-            _input.value = TextEditingValue(
-              text: text,
-              selection: TextSelection.collapsed(offset: start + 1),
+            editable.userUpdateTextEditingValue(
+              TextEditingValue(
+                text: text,
+                selection: TextSelection.collapsed(offset: start + 1),
+              ),
+              SelectionChangedCause.keyboard,
             );
-            chat.draft = text;
-            widget.onChanged();
             return KeyEventResult.handled;
           }
           if (configured && chat.canSend) {
-            widget.onSend();
+            _send();
           }
           return KeyEventResult.handled;
         }
@@ -1423,10 +1466,9 @@ class _AiPanelState extends State<_AiPanel> {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final transcriptSpace = math.min(
-                    48.0,
-                    constraints.maxHeight * .15,
-                  );
+                  final transcriptSpace = chat.pending || chat.executing
+                      ? math.min(48.0, constraints.maxHeight * .5)
+                      : math.min(48.0, constraints.maxHeight * .15);
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -1484,10 +1526,62 @@ class _AiPanelState extends State<_AiPanel> {
         ),
       ),
     );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        panel,
+        if (_copyTipTimer != null)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Center(
+                child: Semantics(
+                  liveRegion: true,
+                  child: Material(
+                    key: const ValueKey('ai-copy-tip'),
+                    color: Color.alphaBlend(
+                      colors.text.withValues(alpha: .14),
+                      colors.surfaceRaised,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(color: colors.border),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 28,
+                        vertical: 18,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.check, size: 30, color: colors.accent),
+                          const SizedBox(height: 8),
+                          Text(
+                            tr('已复制'),
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: colors.text,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _transcript(_Conversation chat, bool configured) {
     final colors = AppTheme.of(context);
+    final busy = chat.pending || chat.executing;
+    final status = chat.status.isNotEmpty
+        ? chat.status
+        : tr(chat.partial.isEmpty ? '正在思考…' : '正在生成…');
     final canRegenerate = !chat.pending &&
         !chat.executing &&
         chat.toolCall == null &&
@@ -1505,11 +1599,22 @@ class _AiPanelState extends State<_AiPanel> {
         chat.partial.isEmpty &&
         lastMessage?['role'] == 'assistant' &&
         lastMessage?['tool_calls'] == null;
-    return chat.messages.isEmpty && chat.queuedMessages.isEmpty
+    final transcript = chat.messages.isEmpty && chat.queuedMessages.isEmpty
         ? _empty(configured)
-        : NotificationListener<UserScrollNotification>(
+        : NotificationListener<ScrollNotification>(
             onNotification: (notification) {
-              _followOutput = notification.metrics.extentAfter < 72;
+              if (notification.depth != 0 ||
+                  notification.metrics.axis != Axis.vertical) {
+                return false;
+              }
+              if (notification is UserScrollNotification &&
+                  notification.direction == ScrollDirection.forward) {
+                _followOutput = false;
+              } else if (notification is ScrollUpdateNotification &&
+                  _scroll.position.userScrollDirection ==
+                      ScrollDirection.reverse) {
+                _followOutput = notification.metrics.extentAfter < 72;
+              }
               return false;
             },
             child: ListView(
@@ -1520,6 +1625,7 @@ class _AiPanelState extends State<_AiPanel> {
                   _Message(
                     key: ObjectKey(message),
                     message: message,
+                    onCopy: _copyText,
                     trailingAction:
                         regenerateOnLastMessage && identical(message, lastMessage)
                         ? regenerate
@@ -1558,6 +1664,7 @@ class _AiPanelState extends State<_AiPanel> {
                   _Message(
                     key: ObjectKey(chat),
                     message: {'role': 'assistant', 'content': chat.partial},
+                    onCopy: _copyText,
                     streaming: chat.pending,
                     trailingAction: regenerate,
                   ),
@@ -1581,9 +1688,7 @@ class _AiPanelState extends State<_AiPanel> {
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          chat.status.isNotEmpty
-                              ? chat.status
-                              : tr(chat.partial.isEmpty ? '正在思考…' : '正在生成…'),
+                          status,
                           style: TextStyle(fontSize: 12, color: colors.textDim),
                         ),
                       ],
@@ -1625,7 +1730,11 @@ class _AiPanelState extends State<_AiPanel> {
                     ),
                   ),
                   for (final message in chat.queuedMessages)
-                    _Message(key: ObjectKey(message), message: message),
+                    _Message(
+                      key: ObjectKey(message),
+                      message: message,
+                      onCopy: _copyText,
+                    ),
                 ],
                 if (regenerate != null &&
                     !regenerateOnLastMessage &&
@@ -1637,6 +1746,38 @@ class _AiPanelState extends State<_AiPanel> {
               ],
             ),
           );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        transcript,
+        if (busy)
+          Positioned(
+            bottom: 8,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: IconButton.outlined(
+                key: const ValueKey('ai-busy-tip'),
+                tooltip: '$status · ${tr('滚动到底部')}',
+                style: IconButton.styleFrom(
+                  backgroundColor: colors.surfaceRaised,
+                  foregroundColor: colors.accent,
+                  side: BorderSide(color: colors.border),
+                  minimumSize: const Size.square(34),
+                  fixedSize: const Size.square(34),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.more_horiz, size: 20),
+                onPressed: () {
+                  _followOutput = true;
+                  _scrollToLatest();
+                },
+              ),
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _composer(_Conversation chat, bool configured) {
@@ -1779,7 +1920,7 @@ class _AiPanelState extends State<_AiPanel> {
                         tooltip: tr('发送'),
                         visualDensity: VisualDensity.compact,
                         icon: const Icon(Icons.arrow_upward, size: 17),
-                        onPressed: configured && chat.canSend ? widget.onSend : null,
+                        onPressed: configured && chat.canSend ? _send : null,
                       ),
                     ],
                   ),
@@ -2158,10 +2299,12 @@ class _Message extends StatefulWidget {
   const _Message({
     super.key,
     required this.message,
+    required this.onCopy,
     this.streaming = false,
     this.trailingAction,
   });
   final Map<String, dynamic> message;
+  final ValueChanged<String> onCopy;
   final bool streaming;
   final Widget? trailingAction;
 
@@ -2171,14 +2314,6 @@ class _Message extends StatefulWidget {
 
 class _MessageState extends State<_Message> {
   final _selection = _MessageSelectionDelegate();
-
-  Future<void> _copyText(String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(tr('已复制'))));
-    }
-  }
 
   @override
   void dispose() {
@@ -2298,7 +2433,7 @@ class _MessageState extends State<_Message> {
                   ?widget.trailingAction,
                   if (canCopy)
                     TextButton.icon(
-                      onPressed: () => _copyText(reply),
+                      onPressed: () => widget.onCopy(reply),
                       icon: const Icon(Icons.copy, size: 14),
                       label: Text(tr('复制输出')),
                     ),
@@ -2418,7 +2553,7 @@ class _MessageState extends State<_Message> {
                 Icon(Icons.code, size: 13, color: colors.textDim),
                 const Spacer(),
                 TextButton.icon(
-                  onPressed: () => _copyText(code),
+                  onPressed: () => widget.onCopy(code),
                   icon: const Icon(Icons.copy, size: 12),
                   label: Text(tr('复制'), style: const TextStyle(fontSize: 10)),
                 ),

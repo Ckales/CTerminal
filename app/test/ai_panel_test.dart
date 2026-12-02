@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cterminal/app_state.dart';
 import 'package:cterminal/pane_tree.dart';
@@ -10,9 +11,12 @@ import 'package:cterminal/terminal/terminal_session.dart';
 import 'package:cterminal/theme.dart';
 import 'package:cterminal/ui/ai_workspace.dart';
 import 'package:cterminal/ui/settings/ai_page.dart';
+import 'package:cterminal/ui/settings/settings_page.dart';
+import 'package:cterminal/ui/settings/widgets.dart';
 import 'package:cterminal/window_control.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -231,6 +235,7 @@ Map<String, dynamic> _config({bool service = true}) => {
     'baseUrl': service ? 'https://api.example.com/v1' : '',
     'model': service ? 'test-model' : '',
     'panelPosition': 'right',
+    'inputSource': 'current',
     'activePreset': 'general',
     'systemPrompt': '',
   },
@@ -308,6 +313,7 @@ void main() {
     bool service = true,
     List<TerminalSession>? sessions,
     bool startSessions = false,
+    Widget child = const ColoredBox(color: Colors.black),
   }) async {
     final app = AppState(config: _config(service: service));
     for (final session in sessions ?? <TerminalSession>[]) {
@@ -336,7 +342,7 @@ void main() {
           child: MaterialApp(
             theme: materialTheme(AppColors.dark),
             home: Scaffold(
-              body: AiWorkspace(child: const ColoredBox(color: Colors.black)),
+              body: AiWorkspace(child: child),
             ),
           ),
         ),
@@ -346,6 +352,66 @@ void main() {
     await tester.pumpAndSettle();
     return app;
   }
+
+  testWidgets('AI 输入框独立保存输入法，聚焦时切换，离开时恢复', (tester) async {
+    final app = await mountWorkspace(
+      tester,
+      child: SettingsPage(tab: SettingsTab('application')),
+    );
+    final inputSources = <String?>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(WindowControl.channel, (call) async {
+      if (call.method == 'setAiInputSource') {
+        inputSources.add(call.arguments as String?);
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(WindowControl.channel, null);
+    });
+    final dropdown = find.descendant(
+      of: find.byWidgetPredicate(
+        (widget) => widget is ConfigDropdown && widget.path == 'ai.inputSource',
+      ),
+      matching: find.byType(ChoiceDropdown),
+    );
+    await tester.ensureVisible(dropdown);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceDropdown>(dropdown).value, 'current');
+    await tester.tap(dropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('中文'));
+    await tester.pumpAndSettle();
+    final saved = jsonDecode(api.savedConfigs.single) as Map;
+    expect(saved['ai']['inputSource'], 'zh');
+    expect(saved['application']['englishInputOnActivate'], false);
+
+    final input = find.byKey(const ValueKey('ai-input'));
+    await tester.showKeyboard(input);
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh']);
+
+    tester.widget<TextField>(input).focusNode!.unfocus();
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh', null]);
+
+    await app.updateConfig((config) => config['ai']['inputSource'] = 'en');
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh', null]);
+    await tester.showKeyboard(input);
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh', null, 'en']);
+
+    await app.updateConfig((config) => config['ai']['inputSource'] = 'current');
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh', null, 'en', null]);
+    await app.updateConfig((config) => config['ai']['inputSource'] = 'en');
+    await tester.pumpAndSettle();
+    app.toggleAi();
+    await tester.pumpAndSettle();
+    expect(inputSources, ['zh', null, 'en', null, 'en', null]);
+    app.dispose();
+  }, skip: !Platform.isMacOS);
 
   testWidgets('消息和草稿保存到本地，重建后可从历史恢复并独立续聊', (tester) async {
     const answer = 'saved **answer**';
@@ -381,6 +447,8 @@ void main() {
     await tester.tap(find.text('复制输出'));
     await tester.pump();
     expect(clipboard, answer);
+    expect(find.textContaining('已复制'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),
       'next draft',
@@ -714,6 +782,35 @@ void main() {
     app.dispose();
   });
 
+  testWidgets('AI 输入框换行超出可见区域时跟随光标滚动', (tester) async {
+    final app = await mountWorkspace(tester);
+    final input = find.byKey(const ValueKey('ai-input'));
+    final resizeHandle = find.byKey(const ValueKey('ai-input-resize-handle'));
+    await tester.drag(resizeHandle, const Offset(0, 50));
+    await tester.pumpAndSettle();
+    await tester.enterText(input, '!!\n1');
+    await tester.pumpAndSettle();
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+
+    final editable = tester.state<EditableTextState>(find.byType(EditableText));
+    expect(editable.textEditingValue.text, '!!\n1\n');
+    expect(
+      editable.textEditingValue.selection,
+      const TextSelection.collapsed(offset: 5),
+    );
+    final renderEditable = editable.renderEditable;
+    final caret = renderEditable.getLocalRectForCaret(
+      editable.textEditingValue.selection.extent,
+    );
+    expect(caret.top, greaterThanOrEqualTo(0));
+    expect(caret.bottom, lessThanOrEqualTo(renderEditable.size.height));
+    app.dispose();
+  });
+
   testWidgets('流式增量立即显示；中断后重试不重复追加用户消息', (tester) async {
     final app = await mountWorkspace(tester);
     await tester.enterText(
@@ -763,11 +860,170 @@ void main() {
         return null;
       },
     );
+    final input = find.byKey(const ValueKey('ai-input'));
+    final inputRect = tester.getRect(input);
+    final sendRect = tester.getRect(find.byTooltip('发送'));
     await tester.tap(find.text('复制'));
     await tester.pump();
     expect(clipboard, 'echo ready');
+    final copyTip = find.byKey(const ValueKey('ai-copy-tip'));
+    final aiPanel = find.byKey(const ValueKey('ai-dock-panel'));
+    expect(copyTip, findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(tester.getRect(input), inputRect);
+    expect(tester.getRect(find.byTooltip('发送')), sendRect);
+    expect(tester.getCenter(copyTip), tester.getCenter(aiPanel));
+    expect(copyTip.hitTestable(), findsNothing);
+    expect(find.textContaining('Shift+Enter 换行'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.text('复制'));
+    await tester.pump(const Duration(seconds: 1));
+    expect(copyTip, findsOneWidget);
+    app.config['ai']['panelPosition'] = 'bottom';
+    app.notifyListeners();
+    await tester.pump();
+    expect(tester.getCenter(copyTip), tester.getCenter(aiPanel));
+    await tester.pump(const Duration(milliseconds: 550));
+    expect(copyTip, findsNothing);
     app.dispose();
   });
+
+  for (final panelPosition in ['right', 'bottom']) {
+    testWidgets('流式输出时鼠标上滚可暂停跟随，回到底部后恢复（$panelPosition）', (tester) async {
+      final app = await mountWorkspace(tester);
+      app.config['ai']['panelPosition'] = panelPosition;
+      app.notifyListeners();
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const ValueKey('ai-input')), 'explain');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      final events = api.chats.single.events;
+      events.add(
+        ai.AiChatEvent(
+          kind: 'delta',
+          text: List.generate(80, (index) => 'Response line $index').join('\n'),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+
+      final messages = find.descendant(
+        of: find.byKey(const ValueKey('ai-dock-panel')),
+        matching: find.byType(ListView),
+      );
+      final controller = tester.widget<ListView>(messages).controller!;
+      final scrollPoint = tester.getTopLeft(messages) + const Offset(12, 12);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(controller.position.maxScrollExtent, greaterThan(200));
+      expect(
+        controller.offset,
+        closeTo(controller.position.maxScrollExtent, 1),
+      );
+      expect(controller.position.extentAfter, closeTo(0, 1));
+
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, -24),
+        ),
+      );
+      await tester.pump();
+      final readingOffset = controller.offset;
+      expect(controller.position.extentAfter, greaterThan(20));
+      expect(controller.position.extentAfter, lessThan(72));
+      final outputExtent = controller.position.maxScrollExtent;
+
+      for (var index = 0; index < 3; index++) {
+        events.add(
+          ai.AiChatEvent(kind: 'delta', text: '\n\nMore output $index'),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump();
+        expect(
+          find.text('More output $index', findRichText: true),
+          findsOneWidget,
+        );
+        expect(controller.offset, closeTo(readingOffset, 1));
+      }
+      expect(controller.position.maxScrollExtent, greaterThan(outputExtent));
+
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, 10000),
+        ),
+      );
+      await tester.pump();
+      expect(controller.position.extentAfter, closeTo(0, 1));
+      events.add(
+        const ai.AiChatEvent(kind: 'delta', text: '\n\nLatest output'),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump();
+      expect(controller.position.extentAfter, closeTo(0, 1));
+
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, -250),
+        ),
+      );
+      await tester.pump();
+      expect(controller.position.extentAfter, greaterThan(200));
+      final busyTip = find.byKey(const ValueKey('ai-busy-tip'));
+      expect(busyTip.hitTestable(), findsOneWidget);
+      await tester.tap(busyTip);
+      await tester.pump();
+      expect(controller.position.extentAfter, closeTo(0, 1));
+
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, -250),
+        ),
+      );
+      await tester.pump();
+      final input = find.byKey(const ValueKey('ai-input'));
+      await tester.enterText(input, 'queued follow-up');
+      await tester.pump();
+      expect(controller.position.extentAfter, greaterThan(200));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(api.chats, hasLength(1));
+      expect(controller.position.extentAfter, closeTo(0, 1));
+      expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+
+      events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(api.chats, hasLength(2));
+      expect(api.chats.last.messages, contains('queued follow-up'));
+      api.chats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+      await tester.pumpAndSettle();
+      expect(busyTip, findsNothing);
+
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, -250),
+        ),
+      );
+      await tester.pump();
+      expect(controller.position.extentAfter, greaterThan(200));
+      await tester.enterText(input, 'follow up');
+      await tester.pump();
+      expect(controller.position.extentAfter, greaterThan(200));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(api.chats, hasLength(3));
+      expect(controller.position.extentAfter, closeTo(0, 1));
+      api.chats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+      await tester.pumpAndSettle();
+      app.dispose();
+    });
+  }
 
   testWidgets(
     '拖选 AI 回复的多个段落和代码块后一次复制',
@@ -992,6 +1248,10 @@ void main() {
     await tester.pump();
     expect(api.toolExecutions, hasLength(1));
     expect(find.text('正在执行命令…'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('ai-busy-tip')).hitTestable(),
+      findsOneWidget,
+    );
 
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),
@@ -1139,9 +1399,11 @@ void main() {
     await tester.pump();
     expect(find.text('待发送'), findsOneWidget);
 
-    _emitToolCall(first.events, name: 'read_terminal_screen', toolArguments: {
-      'scrollback_offset': 0,
-    });
+    _emitToolCall(
+      first.events,
+      name: 'read_terminal_screen',
+      toolArguments: {'scrollback_offset': 0},
+    );
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.screenReads, isEmpty);
     expect(api.agentChats, hasLength(2));

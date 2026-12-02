@@ -292,6 +292,12 @@ const _english = <String, String>{
       'Select an enabled English input source whenever you switch to the app',
   '离开 CTerminal 时恢复之前的输入法':
       'Restore the previous input source when leaving CTerminal',
+  'AI 输入框默认输入法': 'Default AI composer input method',
+  '进入 AI 输入框时切换到已启用的输入法，离开时恢复':
+      'Switch to an enabled input source on AI composer focus and restore the previous source on blur',
+  '跟随当前输入法': 'Keep current input method',
+  '英文': 'English',
+  '中文': 'Chinese',
 
   // 终端视图
   '区分大小写': 'Match case',

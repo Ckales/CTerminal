@@ -51,6 +51,10 @@ abstract final class WindowControl {
     if (_mac) _send('setEnglishInputOnActivate', enabled);
   }
 
+  static void setAiInputSource(String? language) {
+    if (_mac) _send('setAiInputSource', language);
+  }
+
   /// 调用前调用方已完成确认和状态保存
   static Future<void> close() async {
     if (_mac) {

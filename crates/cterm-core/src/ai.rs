@@ -37,33 +37,66 @@ const PREPARED_CHAT_TTL: Duration = Duration::from_secs(15 * 60);
 /// behavior through inherited aliases, functions, PATH, or other shell/environment state.
 /// Shell syntax and unknown commands/options fail closed.
 pub fn command_can_auto_execute(command: &str) -> bool {
-    if command.is_empty()
-        || command.len() > 4096
-        || !command.is_ascii()
-        || command.bytes().any(|byte| {
-            !(byte.is_ascii_alphanumeric()
-                || matches!(byte, b' ' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b',' | b'+' | b'^' | b'~' | b'-'))
-        })
-    {
+    if command.len() > 4096 || command.chars().any(char::is_control) {
         return false;
     }
 
-    let words: Vec<&str> = command.split_whitespace().collect();
-    if words.is_empty() || words.len() > 128 {
+    let Some(words) = literal_command_words(command) else {
         return false;
-    }
+    };
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
 
-    match words[0] {
-        "pwd" => words.len() == 1 || (words.len() == 2 && matches!(words[1], "-L" | "-P")),
-        "ls" => safe_ls_args(&words[1..]),
-        "cat" => safe_cat_args(&words[1..]),
-        "head" | "tail" => safe_head_tail_args(&words[1..]),
-        "wc" => safe_wc_args(&words[1..]),
-        "uname" => words[1..].iter().all(|arg| matches!(*arg, "-a" | "-s" | "-n" | "-r" | "-v" | "-m" | "-p" | "-i" | "-o")),
-        "grep" => safe_grep_args(&words[1..]),
-        "git" => safe_git_args(&words[1..]),
+    match *program {
+        "pwd" => matches!(args, [] | ["-L" | "-P"]),
+        "ls" => safe_ls_args(args),
+        "cat" => safe_cat_args(args),
+        "head" | "tail" => safe_head_tail_args(args),
+        "wc" => safe_wc_args(args),
+        "uname" => args.iter().all(|arg| matches!(*arg, "-a" | "-s" | "-n" | "-r" | "-v" | "-m" | "-p" | "-i" | "-o")),
+        "grep" | "rg" => safe_grep_args(program, args),
+        "git" => safe_git_args(args),
         _ => false,
     }
+}
+
+// Only standalone literal words are accepted. Quoted regex syntax is data, while
+// the same characters unquoted could compose or expand shell commands.
+fn literal_command_words(mut input: &str) -> Option<Vec<&str>> {
+    let mut words = Vec::new();
+    input = input.trim_start_matches(' ');
+    while !input.is_empty() {
+        let (word, rest) = if input.starts_with(['\'', '"']) {
+            let quote = input.as_bytes()[0] as char;
+            let body = &input[1..];
+            let end = body.find(quote)?;
+            let word = &body[..end];
+            let rest = &body[end + 1..];
+            if (quote == '"' && word.contains(['$', '`', '\\']))
+                || (!rest.is_empty() && !rest.starts_with(' '))
+            {
+                return None;
+            }
+            (word, rest)
+        } else {
+            let end = input.find(' ').unwrap_or(input.len());
+            let word = &input[..end];
+            if !word.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b',' | b'+' | b'^' | b'~' | b'-')
+            }) {
+                return None;
+            }
+            (word, &input[end..])
+        };
+        words.push(word);
+        if words.len() > 128 {
+            return None;
+        }
+        input = rest.trim_start_matches(' ');
+    }
+    Some(words)
 }
 
 fn safe_cat_args(args: &[&str]) -> bool {
@@ -152,16 +185,20 @@ fn safe_wc_args(args: &[&str]) -> bool {
     saw_path
 }
 
-fn safe_grep_args(args: &[&str]) -> bool {
+fn safe_grep_args(program: &str, args: &[&str]) -> bool {
     let mut index = 0;
     while index < args.len() && args[index].starts_with('-') && args[index] != "--" {
         let option = args[index];
         match option {
             "-F" | "--fixed-strings" => {}
+            "-E" | "--extended-regexp" if program != "rg" => {}
             "-i" | "-n" | "-H" | "-h" | "-l" | "-L" | "-c" | "-w" | "-x"
             | "--ignore-case" | "--line-number" | "--with-filename" | "--no-filename"
             | "--count" | "--word-regexp" | "--line-regexp" => {}
-            _ if option.starts_with('-') && option.len() > 1 && option[1..].bytes().all(|byte| matches!(byte, b'i' | b'n' | b'H' | b'h' | b'l' | b'L' | b'c' | b'w' | b'x' | b'F')) => {}
+            _ if option.len() > 1 && option[1..].bytes().all(|byte| {
+                matches!(byte, b'i' | b'n' | b'H' | b'h' | b'l' | b'L' | b'c' | b'w' | b'x' | b'F')
+                    || (byte == b'E' && program != "rg")
+            }) => {}
             _ => return false,
         }
         index += 1;
@@ -169,19 +206,13 @@ fn safe_grep_args(args: &[&str]) -> bool {
     if index < args.len() && args[index] == "--" {
         index += 1;
     }
-    if index >= args.len() || !safe_grep_pattern(args[index]) {
+    if index >= args.len() || args[index].is_empty() {
         return false;
     }
     index += 1;
-    index < args.len() && args[index..].iter().all(|path| safe_path(path))
-}
-
-fn safe_grep_pattern(pattern: &str) -> bool {
-    !pattern.is_empty()
-        && pattern.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b',' | b'+' | b'^' | b'~' | b'-')
-        })
+    let paths = &args[index..];
+    let paths = paths.strip_prefix(&["--"]).unwrap_or(paths);
+    (program != "grep" || !paths.is_empty()) && paths.iter().all(|path| safe_path(path))
 }
 
 fn safe_count(value: &str) -> bool {
@@ -212,15 +243,27 @@ fn safe_ls_args(args: &[&str]) -> bool {
     true
 }
 
-fn safe_git_args(args: &[&str]) -> bool {
-    let (no_pager, args) = match args.split_first() {
-        Some((first, rest)) if *first == "--no-pager" => (true, rest),
-        Some(_) => (false, args),
-        None => return false,
-    };
+fn safe_git_args(mut args: &[&str]) -> bool {
+    let mut no_pager = false;
+    loop {
+        match args {
+            ["--no-pager", rest @ ..] => {
+                no_pager = true;
+                args = rest;
+            }
+            ["-C", path, rest @ ..] if safe_path(path) => args = rest,
+            _ => break,
+        }
+    }
     let Some((subcommand, rest)) = args.split_first() else {
         return false;
     };
+    if !no_pager {
+        return false;
+    }
+    if *subcommand == "grep" {
+        return safe_grep_args("git grep", rest);
+    }
     if !matches!(*subcommand, "status" | "diff" | "log" | "show") {
         return false;
     }
@@ -257,12 +300,11 @@ fn safe_git_args(args: &[&str]) -> bool {
             return false;
         }
     }
-    no_pager
-        && match *subcommand {
-            "diff" | "show" => no_ext_diff && no_textconv,
-            "status" | "log" => true,
-            _ => false,
-        }
+    match *subcommand {
+        "diff" | "show" => no_ext_diff && no_textconv,
+        "status" | "log" => true,
+        _ => false,
+    }
 }
 
 fn safe_git_option(subcommand: &str, option: &str) -> bool {
@@ -1948,6 +1990,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_execute_allows_quoted_read_only_searches() {
+        for command in [
+            "git -C /srv/example --no-pager grep -nE 'app-center/session/quota|VITE_.*GATEWAY|appCenterURL' -- src .env.example",
+            "git --no-pager -C /srv/example grep -n 'quota' -- src",
+            "grep -nE 'quota|route' .env.example",
+            "grep -n \"quota route\" .env.example",
+            "rg -n 'quota|route' src",
+        ] {
+            assert!(command_can_auto_execute(command), "should allow: {command}");
+        }
+    }
+
+    #[test]
     fn auto_execute_rejects_shell_composition_and_expansion() {
         for command in [
             "pwd; rm -rf /",
@@ -1960,6 +2015,12 @@ mod tests {
             "echo `id`",
             "$(touch marker)",
             "pwd\nrm -rf /",
+            "grep -n 'quota' .env.example > result.txt",
+            "grep -n 'quota' .env.example; touch marker",
+            "grep -n \"$(touch marker)\" .env.example",
+            "grep -n \"`touch marker`\" .env.example",
+            "grep -n 'quota'*.txt .env.example",
+            "grep -n 'quota .env.example",
             "git status # then rm -rf /",
             "git status;git diff",
             "git status",
@@ -1979,6 +2040,13 @@ mod tests {
             "git clean -fd",
             "git checkout -- file",
             "git status --exec=sh",
+            "git -C /srv/example --no-pager checkout -- file",
+            "git -C /srv/example --no-pager grep --open-files-in-pager=sh quota -- src",
+            "git --no-pager grep --textconv quota -- src",
+            "rg --pre sh quota src",
+            "systemctl restart example",
+            "cargo build",
+            "sed -i 's/a/b/' .env.example",
             "find . -exec rm -rf {} \\;",
             "xargs sh",
             "sh -c 'pwd'",

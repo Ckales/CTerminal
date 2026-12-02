@@ -65,6 +65,7 @@ pub struct AiSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<AiReasoningEffort>,
     pub panel_position: AiPanelPosition,
+    pub input_source: AiInputSource,
     pub system_prompt: String,
     pub prompt_presets: Vec<AiPromptPreset>,
     pub active_preset: String,
@@ -77,11 +78,20 @@ impl Default for AiSettings {
             model: String::new(),
             reasoning_effort: None,
             panel_position: AiPanelPosition::Right,
+            input_source: AiInputSource::Current,
             system_prompt: String::new(),
             prompt_presets: default_ai_prompt_presets(),
             active_preset: "general".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiInputSource {
+    Current,
+    En,
+    Zh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1187,6 +1197,7 @@ mod tests {
         let config = parse(r#"{"version":1,"terminal":{"fontSize":17}}"#).unwrap();
         assert_eq!(config.ai, AiSettings::default());
         assert_eq!(config.ai.panel_position, AiPanelPosition::Right);
+        assert_eq!(config.ai.input_source, AiInputSource::Current);
         assert_eq!(config.ai.active_preset, "general");
         assert_eq!(
             config
@@ -1238,6 +1249,24 @@ mod tests {
         invalid_save.ai.prompt_presets.clear();
         assert!(save_to(&path, &invalid_save).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ai_input_source_round_trips_independently_of_app_input() {
+        for (name, source) in [
+            ("current", AiInputSource::Current),
+            ("en", AiInputSource::En),
+            ("zh", AiInputSource::Zh),
+        ] {
+            let json = format!(
+                r#"{{"application":{{"englishInputOnActivate":true}},"ai":{{"inputSource":"{name}"}}}}"#
+            );
+            let config = parse(&json).unwrap();
+            assert_eq!(config.ai.input_source, source);
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["application"]["englishInputOnActivate"], true);
+            assert_eq!(saved["ai"]["inputSource"], name);
+        }
     }
 
     #[test]

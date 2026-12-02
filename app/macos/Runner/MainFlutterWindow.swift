@@ -11,6 +11,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var englishInputOnActivate = false
   private var inputSourceBeforeActivation: TISInputSource?
   private var didSelectEnglishInput = false
+  private var aiInputSourceLanguage: String?
+  private var inputSourceBeforeAIComposer: TISInputSource?
   /// Dart 在拖动越过阈值后才调 startDrag，系统拖动要拿最初的 mouseDown 才能让窗口跟住鼠标
   private var lastMouseDown: NSEvent?
   /// 显示器重配是按屏幕逐个 begin/end 的，全部结束才把 isMovable 关回去
@@ -48,7 +50,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       self?.captureInputSource()
     }
     NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.selectEnglishInputSource()
+      self?.applyInputSourceOverrides()
     }
     NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
       self?.restoreInputSource()
@@ -101,11 +103,20 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         GlobalHotkey.shared.register(call.arguments as? [String: Any]) { [weak self] in self?.toggleVisibility() }
         result(nil)
       case "setEnglishInputOnActivate":
-        self.englishInputOnActivate = call.arguments as? Bool == true
-        if self.englishInputOnActivate {
-          if NSApp.isActive { self.selectEnglishInputSource() }
-        } else {
-          self.restoreInputSource()
+        let enabled = call.arguments as? Bool == true
+        if enabled != self.englishInputOnActivate {
+          self.restoreAIComposerInputSource()
+          self.englishInputOnActivate = enabled
+          if !enabled { self.restoreInputSource() }
+          self.applyInputSourceOverrides()
+        }
+        result(nil)
+      case "setAiInputSource":
+        let language = call.arguments as? String
+        if language != self.aiInputSourceLanguage {
+          self.restoreAIComposerInputSource()
+          self.aiInputSourceLanguage = language
+          self.applyAIComposerInputSource()
         }
         result(nil)
       case "readClipboardImage":
@@ -196,6 +207,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     channel?.invokeMethod("fullScreenChanged", arguments: false)
   }
 
+  func windowDidBecomeKey(_ notification: Notification) {
+    applyInputSourceOverrides()
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    restoreAIComposerInputSource()
+  }
+
   deinit {
     if let screenCallbackInfo = screenCallbackInfo {
       CGDisplayRemoveReconfigurationCallback(MainFlutterWindow.screenReconfigurationCallback, screenCallbackInfo)
@@ -230,23 +249,47 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     inputSourceBeforeActivation = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
   }
 
+  private func applyInputSourceOverrides() {
+    guard NSApp.isActive else { return }
+    selectEnglishInputSource()
+    applyAIComposerInputSource()
+  }
+
+  private func applyAIComposerInputSource() {
+    guard NSApp.isActive, isKeyWindow, inputSourceBeforeAIComposer == nil,
+          let language = aiInputSourceLanguage,
+          let previous = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+          let source = TISCopyInputSourceForLanguage(language as CFString)?.takeRetainedValue() else { return }
+    let status = TISSelectInputSource(source)
+    if status == noErr {
+      inputSourceBeforeAIComposer = previous
+    } else {
+      NSLog("选择 AI 输入法失败：%d", status)
+    }
+  }
+
   private func selectEnglishInputSource() {
     guard englishInputOnActivate, !didSelectEnglishInput else { return }
     captureInputSource()
-    guard inputSourceBeforeActivation != nil, let source = TISCopyInputSourceForLanguage("en" as CFString)?.takeRetainedValue() else {
-      inputSourceBeforeActivation = nil
-      return
-    }
+    guard inputSourceBeforeActivation != nil,
+          let source = TISCopyInputSourceForLanguage("en" as CFString)?.takeRetainedValue() else { return }
     let status = TISSelectInputSource(source)
     if status == noErr {
       didSelectEnglishInput = true
     } else {
-      inputSourceBeforeActivation = nil
       NSLog("选择英文输入法失败：%d", status)
     }
   }
 
+  private func restoreAIComposerInputSource() {
+    guard let source = inputSourceBeforeAIComposer else { return }
+    inputSourceBeforeAIComposer = nil
+    let status = TISSelectInputSource(source)
+    if status != noErr { NSLog("恢复 AI 输入前的输入法失败：%d", status) }
+  }
+
   private func restoreInputSource() {
+    restoreAIComposerInputSource()
     defer {
       inputSourceBeforeActivation = nil
       didSelectEnglishInput = false

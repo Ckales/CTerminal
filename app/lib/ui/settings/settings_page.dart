@@ -146,6 +146,12 @@ class _ApplicationPage extends StatelessWidget {
       if (Platform.isMacOS)
         const SettingsSection(title: '输入法', children: [
           ConfigSwitch(path: 'application.englishInputOnActivate', label: '切换到 CTerminal 时使用英文输入法', help: '离开 CTerminal 时恢复之前的输入法'),
+          ConfigDropdown(
+            path: 'ai.inputSource',
+            label: 'AI 输入框默认输入法',
+            help: '进入 AI 输入框时切换到已启用的输入法，离开时恢复',
+            options: {'current': '跟随当前输入法', 'en': '英文', 'zh': '中文'},
+          ),
         ]),
     ]);
   }
