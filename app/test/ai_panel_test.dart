@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:cterminal/app_state.dart';
+import 'package:cterminal/pane_tree.dart';
 import 'package:cterminal/src/rust/api/ai.dart' as ai;
 import 'package:cterminal/src/rust/api/terminal.dart' as terminal;
 import 'package:cterminal/src/rust/frb_generated.dart';
@@ -11,6 +12,7 @@ import 'package:cterminal/ui/ai_workspace.dart';
 import 'package:cterminal/ui/settings/ai_page.dart';
 import 'package:cterminal/window_control.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -49,6 +51,8 @@ class _FakeApi extends Fake implements RustLibApi {
         })
       >[];
   final toolExecutions = <({int terminalId, String callId, String command})>[];
+  final screenReads = <({int terminalId, int offset})>[];
+  final terminalInputs = <({int terminalId, String text})>[];
   final openedTerminalIds = <int>[];
   final closedTerminalIds = <int>[];
   final _terminalEvents = <int, StreamController<terminal.TermEvent>>{};
@@ -82,6 +86,24 @@ class _FakeApi extends Fake implements RustLibApi {
   @override
   bool crateApiAiAiToolCanAutoExecute({required String command}) =>
       command == 'pwd';
+
+  @override
+  Future<String> crateApiAiAiToolReadScreen({
+    required int terminalId,
+    required int scrollbackOffset,
+  }) async {
+    screenReads.add((terminalId: terminalId, offset: scrollbackOffset));
+    return jsonEncode({'status': 'screen', 'output': 'continue? [y/n]'});
+  }
+
+  @override
+  Future<String> crateApiAiAiToolSendInput({
+    required int terminalId,
+    required String text,
+  }) async {
+    terminalInputs.add((terminalId: terminalId, text: text));
+    return jsonEncode({'status': 'sent', 'output': ''});
+  }
 
   @override
   Future<void> crateApiAiAiSetApiKey({required String value}) async {
@@ -228,10 +250,12 @@ void _emitToolCall(
   String command = 'pwd',
   int? terminalId,
   bool done = true,
+  String name = 'execute_terminal_command',
+  String callId = 'call_1',
+  Map<String, dynamic>? toolArguments,
 }) {
   final arguments = <String, dynamic>{
-    'command': command,
-    'description': '查看当前目录',
+    ...toolArguments ?? {'command': command, 'description': '查看当前目录'},
   };
   if (terminalId != null) arguments['terminal_id'] = terminalId;
   events.add(
@@ -242,12 +266,9 @@ void _emitToolCall(
         'content': '',
         'tool_calls': [
           {
-            'id': 'call_1',
+            'id': callId,
             'type': 'function',
-            'function': {
-              'name': 'execute_terminal_command',
-              'arguments': jsonEncode(arguments),
-            },
+            'function': {'name': name, 'arguments': jsonEncode(arguments)},
           },
         ],
       }),
@@ -271,6 +292,8 @@ void main() {
     api.chats.clear();
     api.agentChats.clear();
     api.toolExecutions.clear();
+    api.screenReads.clear();
+    api.terminalInputs.clear();
     api.openedTerminalIds.clear();
     api.closedTerminalIds.clear();
     api.nextToolExecution = null;
@@ -372,10 +395,10 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    expect(api.agentChats, isEmpty);
-    expect(api.chats, hasLength(2));
+    expect(api.chats, hasLength(1));
+    expect(api.agentChats.single.terminalId, reopened.activeSession!.id);
     expect(
-      jsonDecode(api.chats.last.messages),
+      jsonDecode(api.agentChats.single.messages),
       contains(equals({'role': 'assistant', 'content': 'saved answer'})),
     );
     reopened.dispose();
@@ -421,64 +444,71 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('AI 输入框快捷粘贴图片，文字剪贴板沿用文本粘贴', (tester) async {
-    const png =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII=';
-    var clipboardHasImage = true;
-    final app = await mountWorkspace(tester);
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(WindowControl.channel, (call) async {
-      return call.method == 'readClipboardImage' && clipboardHasImage
-          ? base64Decode(png)
-          : null;
-    });
-    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-      return switch (call.method) {
-        'Clipboard.getData' => clipboardHasImage ? null : {'text': '粘贴的文字'},
-        'Clipboard.hasStrings' => {'value': !clipboardHasImage},
-        _ => null,
-      };
-    });
-    addTearDown(() {
-      messenger.setMockMethodCallHandler(WindowControl.channel, null);
-      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
-    });
+  testWidgets(
+    'AI 输入框快捷粘贴图片，文字剪贴板沿用文本粘贴',
+    (tester) async {
+      const png =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+      var clipboardHasImage = true;
+      final app = await mountWorkspace(tester);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(WindowControl.channel, (call) async {
+        return call.method == 'readClipboardImage' && clipboardHasImage
+            ? base64Decode(png)
+            : null;
+      });
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        return switch (call.method) {
+          'Clipboard.getData' => clipboardHasImage ? null : {'text': '粘贴的文字'},
+          'Clipboard.hasStrings' => {'value': !clipboardHasImage},
+          _ => null,
+        };
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(WindowControl.channel, null);
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      });
 
-    final input = find.byKey(const ValueKey('ai-input'));
-    final controller = tester.widget<TextField>(input).controller!;
-    await tester.enterText(input, '保留原来的文字');
+      final input = find.byKey(const ValueKey('ai-input'));
+      final controller = tester.widget<TextField>(input).controller!;
+      await tester.enterText(input, '保留原来的文字');
 
-    Future<void> paste() async {
-      final modifier = defaultTargetPlatform == TargetPlatform.macOS
-          ? LogicalKeyboardKey.metaLeft
-          : LogicalKeyboardKey.controlLeft;
-      await tester.sendKeyDownEvent(modifier);
-      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
-      await tester.sendKeyUpEvent(modifier);
-      await tester.pumpAndSettle();
-    }
+      Future<void> paste() async {
+        final modifier = defaultTargetPlatform == TargetPlatform.macOS
+            ? LogicalKeyboardKey.metaLeft
+            : LogicalKeyboardKey.controlLeft;
+        await tester.sendKeyDownEvent(modifier);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(modifier);
+        await tester.pumpAndSettle();
+      }
 
-    await paste();
-    expect(find.byType(Image), findsOneWidget);
-    expect(controller.text, '保留原来的文字');
-    expect(api.chats, isEmpty);
-    await app.saveState();
-    expect((jsonDecode(api.history) as List).single['draftImages'], [
-      'data:image/png;base64,$png',
-    ]);
+      await paste();
+      expect(find.byType(Image), findsOneWidget);
+      expect(controller.text, '保留原来的文字');
+      expect(api.chats, isEmpty);
+      await app.saveState();
+      expect((jsonDecode(api.history) as List).single['draftImages'], [
+        'data:image/png;base64,$png',
+      ]);
 
-    clipboardHasImage = false;
-    controller.selection = TextSelection(
-      baseOffset: 0,
-      extentOffset: controller.text.length,
-    );
-    await paste();
-    expect(controller.text, '粘贴的文字');
-    expect(find.byType(Image), findsOneWidget);
+      clipboardHasImage = false;
+      controller.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: controller.text.length,
+      );
+      await paste();
+      expect(controller.text, '粘贴的文字');
+      expect(find.byType(Image), findsOneWidget);
 
-    await tester.pumpWidget(const SizedBox.shrink());
-    app.dispose();
-  }, variant: TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}));
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
 
   testWidgets('新对话归档旧草稿，历史支持打开和删除', (tester) async {
     final app = await mountWorkspace(tester);
@@ -717,6 +747,73 @@ void main() {
     app.dispose();
   });
 
+  testWidgets(
+    '拖选 AI 回复的多个段落和代码块后一次复制',
+    (tester) async {
+      final app = await mountWorkspace(tester);
+      await tester.enterText(find.byKey(const ValueKey('ai-input')), 'explain');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      final events = api.chats.single.events;
+      events.add(
+        const ai.AiChatEvent(
+          kind: 'delta',
+          text:
+              'First **paragraph**.\n\nSecond `paragraph`.\n\n'
+              '```text\nexample.com\n192.0.2.1\n```\n\nLast paragraph.',
+        ),
+      );
+      events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+      await tester.pumpAndSettle();
+
+      String? clipboard;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final first = find.text('First paragraph.', findRichText: true);
+      final last = find.text('Last paragraph.', findRichText: true);
+      final firstBounds = tester.getRect(first);
+      final lastBounds = tester.getRect(last);
+      final mouse = await tester.startGesture(
+        firstBounds.centerLeft + const Offset(1, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveTo(tester.getCenter(last));
+      await tester.pump();
+      await mouse.moveTo(lastBounds.centerRight - const Offset(1, 0));
+      await mouse.up();
+      await tester.pump();
+      final modifier = defaultTargetPlatform == TargetPlatform.macOS
+          ? LogicalKeyboardKey.metaLeft
+          : LogicalKeyboardKey.controlLeft;
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pump();
+
+      expect(
+        clipboard,
+        'First paragraph.\n\nSecond paragraph.\n\n'
+        'example.com\n192.0.2.1\n\nLast paragraph.',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
+
   testWidgets('SDK 状态事件显示安装进度且不结束请求', (tester) async {
     final app = await mountWorkspace(tester);
     await tester.enterText(find.byKey(const ValueKey('ai-input')), 'use Cline');
@@ -848,6 +945,192 @@ void main() {
     app.dispose();
   });
 
+  testWidgets('命令执行期间发送的补充消息排在对应工具结果后续传给 AI', (tester) async {
+    final session = _session('first');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'show current directory',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+
+    _emitToolCall(api.agentChats.single.events);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('确认执行'), findsOneWidget);
+
+    final toolExecution = Completer<String>();
+    api.nextToolExecution = toolExecution;
+    await tester.tap(find.text('确认执行'));
+    await tester.pump();
+    expect(api.toolExecutions, hasLength(1));
+    expect(find.text('正在执行命令…'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'also explain the result',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.agentChats, hasLength(1));
+    expect(find.text('待发送'), findsOneWidget);
+
+    toolExecution.complete(
+      jsonEncode({
+        'output': '/tmp/example',
+        'exitCode': 0,
+        'status': 'completed',
+      }),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.agentChats, hasLength(2));
+
+    final nextMessages = jsonDecode(api.agentChats.last.messages) as List;
+    final assistantIndex = nextMessages.indexWhere(
+      (message) =>
+          message['role'] == 'assistant' && message['tool_calls'] is List,
+    );
+    final toolIndex = nextMessages.indexWhere(
+      (message) => message['role'] == 'tool',
+    );
+    final supplementIndex = nextMessages.indexWhere(
+      (message) =>
+          message['role'] == 'user' &&
+          message['content'] == 'also explain the result',
+    );
+    expect(assistantIndex, greaterThanOrEqualTo(0));
+    expect(toolIndex, greaterThan(assistantIndex));
+    expect(supplementIndex, greaterThan(toolIndex));
+    expect(nextMessages[toolIndex]['tool_call_id'], 'call_1');
+    expect(
+      jsonDecode(nextMessages[toolIndex]['content'] as String)['status'],
+      'completed',
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('终端读取工具可连续调用超过八轮', (tester) async {
+    final session = _session('first');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'inspect the terminal repeatedly',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+
+    const callCount = 10;
+    for (var index = 0; index < callCount; index++) {
+      _emitToolCall(
+        api.agentChats[index].events,
+        name: 'read_terminal_screen',
+        callId: 'read_$index',
+        toolArguments: {'scrollback_offset': index},
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(api.agentChats, hasLength(index + 2));
+    }
+
+    expect(api.screenReads, hasLength(callCount));
+    expect(api.agentChats, hasLength(callCount + 1));
+    final finalMessages = jsonDecode(api.agentChats.last.messages) as List;
+    expect(
+      finalMessages.where((message) => message['role'] == 'tool').length,
+      callCount,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('生成期间发送的补充消息在当前回复结束后开始新请求', (tester) async {
+    final app = await mountWorkspace(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'first question',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.chats, hasLength(1));
+
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'first answer'),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'follow-up question',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.chats, hasLength(1));
+    expect(find.text('待发送'), findsOneWidget);
+
+    api.chats.first.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.chats, hasLength(2));
+    expect(jsonDecode(api.chats.last.messages), [
+      {'role': 'user', 'content': 'first question'},
+      {'role': 'assistant', 'content': 'first answer'},
+      {'role': 'user', 'content': 'follow-up question'},
+    ]);
+
+    api.chats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('已排队的补充消息先于尚未执行的工具提议', (tester) async {
+    final session = _session('first');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+    );
+    final input = find.byKey(const ValueKey('ai-input'));
+    final send = find.byTooltip('发送');
+    await tester.enterText(input, 'inspect the terminal');
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pump();
+    final first = api.agentChats.single;
+
+    await tester.enterText(input, 'do not run that command yet');
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pump();
+    expect(find.text('待发送'), findsOneWidget);
+
+    _emitToolCall(first.events, name: 'read_terminal_screen', toolArguments: {
+      'scrollback_offset': 0,
+    });
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.screenReads, isEmpty);
+    expect(api.agentChats, hasLength(2));
+    final messages = jsonDecode(api.agentChats.last.messages) as List;
+    expect(messages.last['content'], 'do not run that command yet');
+    expect(messages.any((message) => message['tool_calls'] != null), isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
   testWidgets('工具调用需要确认；批准后结果会继续发送给 AI', (tester) async {
     final session = _session('first');
     final app = await mountWorkspace(
@@ -937,6 +1220,9 @@ void main() {
       'output': '/tmp/example',
       'exitCode': 0,
       'status': 'completed',
+      'tool': 'execute_terminal_command',
+      'terminal': 'first',
+      'terminalId': session.id,
     });
     app.dispose();
   });
@@ -1129,11 +1415,19 @@ void main() {
     await tester.tap(find.text('选中当前分屏'));
     await tester.pump();
     expect(
-      tester.widget<CheckboxListTile>(find.byKey(ValueKey('ai-target-${shell.id}'))).value,
+      tester
+          .widget<CheckboxListTile>(
+            find.byKey(ValueKey('ai-target-${shell.id}')),
+          )
+          .value,
       isTrue,
     );
     expect(
-      tester.widget<CheckboxListTile>(find.byKey(ValueKey('ai-target-${admin.id}'))).value,
+      tester
+          .widget<CheckboxListTile>(
+            find.byKey(ValueKey('ai-target-${admin.id}')),
+          )
+          .value,
       isTrue,
     );
     await tester.tap(find.text('完成'));
@@ -1162,7 +1456,12 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     expect(api.agentChats.single.terminalId, shell.id);
-    expect(api.agentChats.single.targetsJson, isNull);
+    final originalTargets =
+        jsonDecode(api.agentChats.single.targetsJson!) as List;
+    expect(originalTargets, [
+      allOf(containsPair('id', shell.id), containsPair('default_target', true)),
+      containsPair('id', admin.id),
+    ]);
 
     app.focusPane(tab, shell);
     await tester.pump();
@@ -1170,7 +1469,9 @@ void main() {
     api.agentChats.single.events.add(
       const ai.AiChatEvent(kind: 'delta', text: 'shell result'),
     );
-    api.agentChats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    api.agentChats.single.events.add(
+      const ai.AiChatEvent(kind: 'done', text: ''),
+    );
     await tester.pumpAndSettle();
     expect(find.text('shell result'), findsOneWidget);
 
@@ -1190,12 +1491,13 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     final followUp = api.agentChats.last;
-    expect(jsonDecode(followUp.targetsJson!) as List, [
-      {'id': admin.id, 'label': '${tab.title} · ${admin.title}'},
-    ]);
+    expect(
+      (jsonDecode(followUp.targetsJson!) as List).single,
+      allOf(containsPair('id', admin.id), containsPair('label', admin.title)),
+    );
     expect(
       jsonDecode(followUp.messages),
-      contains({'role': 'assistant', 'content': 'shell result'}),
+      contains(equals({'role': 'assistant', 'content': 'shell result'})),
     );
     await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
@@ -1232,9 +1534,71 @@ void main() {
     await tester.pump();
     expect(api.agentChats, hasLength(1));
     expect(jsonDecode(api.agentChats.single.targetsJson!) as List, [
-      {'id': shell.id, 'label': 'shell'},
-      {'id': admin.id, 'label': 'admin'},
+      allOf(containsPair('id', shell.id), containsPair('tab', 1)),
+      allOf(containsPair('id', admin.id), containsPair('tab', 2)),
     ]);
+    app.dispose();
+  });
+
+  testWidgets('AI 无需聚焦即可读取另一个分屏并在确认后发送原始输入', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    final tab = app.tabs.first as TerminalTab;
+    final other = app.tabs.last as TerminalTab;
+    expect(app.moveTabToPane(other, tab, shell, SplitSide.bottom), isTrue);
+    app.focusPane(tab, shell);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ai-mode-auto')));
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'read admin',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final targets = jsonDecode(api.agentChats.single.targetsJson!) as List;
+    expect(targets, [
+      allOf(containsPair('id', shell.id), containsPair('pane', [0, 0, 1, 0.5])),
+      allOf(
+        containsPair('id', admin.id),
+        containsPair('pane', [0, 0.5, 1, 0.5]),
+      ),
+    ]);
+    _emitToolCall(
+      api.agentChats.single.events,
+      name: 'read_terminal_screen',
+      terminalId: admin.id,
+      toolArguments: {'scrollback_offset': 0},
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.screenReads, [(terminalId: admin.id, offset: 0)]);
+    expect(app.activeSession, same(shell));
+    expect(api.agentChats, hasLength(2));
+    expect(api.agentChats.last.messages, contains('continue? [y/n]'));
+
+    _emitToolCall(
+      api.agentChats.last.events,
+      name: 'send_terminal_input',
+      callId: 'call_2',
+      terminalId: admin.id,
+      toolArguments: {'text': 'y\r', 'description': 'confirm choice'},
+    );
+    await tester.pumpAndSettle();
+    expect(api.terminalInputs, isEmpty);
+    expect(find.textContaining('${admin.title} · #${admin.id}'), findsWidgets);
+    await tester.ensureVisible(find.text('确认发送'));
+    await tester.tap(find.text('确认发送'));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.terminalInputs, [(terminalId: admin.id, text: 'y\r')]);
+    expect(app.activeSession, same(shell));
+    final toolResult = (jsonDecode(api.agentChats.last.messages) as List).last;
+    expect(jsonDecode(toolResult['content'] as String)['status'], 'sent');
+    await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
   });
 
@@ -1248,9 +1612,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('ai-targets')));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(ValueKey('ai-target-${admin.id}')),
-    );
+    await tester.tap(find.byKey(ValueKey('ai-target-${admin.id}')));
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -1308,9 +1670,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('ai-targets')));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(ValueKey('ai-target-${admin.id}')),
-    );
+    await tester.tap(find.byKey(ValueKey('ai-target-${admin.id}')));
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -1344,9 +1704,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('ai-targets')));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(ValueKey('ai-target-${admin.id}')),
-    );
+    await tester.tap(find.byKey(ValueKey('ai-target-${admin.id}')));
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -1381,9 +1739,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('ai-targets')));
     await tester.pumpAndSettle();
-    await tester.tap(
-      find.byKey(ValueKey('ai-target-${admin.id}')),
-    );
+    await tester.tap(find.byKey(ValueKey('ai-target-${admin.id}')));
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -1454,7 +1810,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    _emitToolCall(api.agentChats.single.events);
+    _emitToolCall(api.agentChats.single.events, terminalId: originalId);
     await tester.pump(const Duration(milliseconds: 50));
 
     app.selectTab(1);
@@ -1623,6 +1979,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('服务默认'), findsOneWidget);
+    await tester.tap(find.text('服务默认'));
+    await tester.pumpAndSettle();
+    expect(find.text('超高'), findsOneWidget);
+    await tester.tap(find.text('超高'));
+    await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('ai-base-url')),
       'https://api.example.com/v1',
@@ -1654,6 +2016,7 @@ void main() {
     expect(api.savedConfigs, hasLength(1));
     final savedAi = (jsonDecode(api.savedConfigs.single) as Map)['ai'] as Map;
     expect(savedAi['systemPrompt'], 'persisted system prompt');
+    expect(savedAi['reasoningEffort'], 'xhigh');
     expect(savedAi['activePreset'], 'custom');
     expect(savedAi['promptPresets'], [
       {'id': 'custom', 'name': '我的预设', 'prompt': 'persisted preset prompt'},

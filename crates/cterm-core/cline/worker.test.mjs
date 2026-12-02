@@ -5,7 +5,21 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-test('the desktop SDK sends an attached image through the configured gateway', async () => {
+async function runWorker(port, request) {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('worker.mjs', import.meta.url))], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  child.stdin.end(JSON.stringify({
+    url: `http://127.0.0.1:${port}/v1/chat/completions`,
+    apiKey: 'unit-test-key',
+    request,
+  }));
+  let output = '';
+  for await (const chunk of child.stdout) output += chunk;
+  return output.trim().split('\n').map(JSON.parse);
+}
+
+test('the catalog budget drops old turns and keeps the latest attached image', async () => {
   const requests = [];
   const server = createServer(async (request, response) => {
     const chunks = [];
@@ -13,7 +27,145 @@ test('the desktop SDK sends an attached image through the configured gateway', a
     requests.push({ path: request.url, body: JSON.parse(Buffer.concat(chunks)) });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(
-      'data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"demo-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Red"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Red"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+      'data: [DONE]\n\n',
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1sAAAAASUVORK5CYII=';
+    const events = await runWorker(server.address().port, {
+      model: 'gpt-4o',
+      messages: [
+        { role: 'system', content: 'Describe the image.' },
+        { role: 'user', content: '日志'.repeat(70000) },
+        { role: 'assistant', content: 'Old log analysis' },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: picture } }] },
+      ],
+    });
+    assert.deepEqual(events, [{ kind: 'delta', text: 'Red' }, { kind: 'done' }]);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].path, '/v1/chat/completions');
+    assert.deepEqual(requests[0].body.messages.map(({ role }) => role), ['system', 'user']);
+    const user = requests[0].body.messages[1];
+    assert.equal(user.content.find((part) => part.type === 'image_url').image_url.url, picture);
+    assert.equal(requests[0].body.tools, undefined);
+    assert.equal(requests[0].body.reasoning_effort, undefined);
+    assert.equal(requests[0].body.parallel_tool_calls, undefined);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('terminal reads stay serial through the Responses retry and continuation', async () => {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ path: request.url, body });
+    if (request.url.endsWith('/chat/completions')) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: {
+        type: 'invalid_request_error',
+        param: 'reasoning_effort',
+        message: 'Function tools with reasoning_effort require you to use /v1/responses',
+      } }));
+      return;
+    }
+    const previousRead = body.input.find((item) => item.type === 'function_call_output');
+    const terminalId = previousRead ? 2 : 1;
+    const item = {
+      type: 'function_call', id: `fc_${terminalId}`, call_id: `read_${terminalId}`,
+      name: 'read_terminal_screen', arguments: JSON.stringify({ terminal_id: terminalId, scrollback_offset: 0 }),
+      status: 'completed',
+    };
+    const initialResponse = {
+      id: 'resp_test', object: 'response', created_at: 1, model: 'gpt-5.4',
+      status: 'in_progress', output: [], error: null, incomplete_details: null, usage: null,
+    };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const event of [
+      { type: 'response.created', response: initialResponse },
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '', status: 'in_progress' } },
+      { type: 'response.function_call_arguments.delta', output_index: 0, item_id: item.id, delta: item.arguments },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { ...initialResponse, status: 'completed', output: [item] } },
+    ]) {
+      response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    }
+    response.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const messages = [{ role: 'user', content: 'Read both terminals.' }];
+    const request = {
+      model: 'gpt-5.4',
+      reasoningEffort: 'high',
+      parallel_tool_calls: false,
+      messages,
+      tools: [{ type: 'function', function: {
+        name: 'read_terminal_screen',
+        description: 'Read the requested terminal',
+        parameters: {
+          type: 'object',
+          properties: { terminal_id: { type: 'integer' }, scrollback_offset: { type: 'integer' } },
+          required: ['terminal_id', 'scrollback_offset'],
+          additionalProperties: false,
+        },
+      } }],
+    };
+    for (const terminalId of [1, 2]) {
+      const events = await runWorker(server.address().port, request);
+      const proposal = events.at(-1);
+      assert.equal(proposal.kind, 'tool');
+      assert.equal(proposal.name, 'read_terminal_screen');
+      assert.deepEqual(JSON.parse(proposal.arguments), { terminal_id: terminalId, scrollback_offset: 0 });
+      messages.push(
+        { role: 'assistant', tool_calls: [{ id: proposal.id, type: 'function', function: {
+          name: proposal.name, arguments: proposal.arguments,
+        } }] },
+        { role: 'tool', tool_call_id: proposal.id, content: `Screen from terminal ${terminalId}` },
+      );
+    }
+    assert.deepEqual(requests.map(({ path, body }) => [path, body.parallel_tool_calls]), [
+      ['/v1/chat/completions', false],
+      ['/v1/responses', false],
+      ['/v1/chat/completions', false],
+      ['/v1/responses', false],
+    ]);
+    assert.equal(requests[0].body.reasoning_effort, 'high');
+    assert.equal(requests.at(-1).body.reasoning.effort, 'high');
+    assert.equal(requests.at(-1).body.input.find((item) => item.type === 'function_call_output').call_id, 'read_1');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+
+test('overflow on a custom model retries with the latest complete tool turn and fixed context', async () => {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks)));
+    if (requests.length === 1) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: {
+        code: 'context_length_exceeded',
+        message: 'Maximum context length exceeded.',
+        type: 'invalid_request_error',
+      } }));
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(
+      'data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"demo-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Latest result received"},"finish_reason":null}]}\n\n' +
       'data: {"id":"chatcmpl-example","object":"chat.completion.chunk","created":1,"model":"demo-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
       'data: [DONE]\n\n',
     );
@@ -21,31 +173,62 @@ test('the desktop SDK sends an attached image through the configured gateway', a
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('worker.mjs', import.meta.url))], {
-      stdio: ['pipe', 'pipe', 'ignore'],
+    const events = await runWorker(server.address().port, {
+      model: 'demo-model',
+      contextPrefixMessages: 1,
+      messages: [
+        { role: 'system', content: 'Use the supplied context.' },
+        { role: 'user', content: 'Fixed terminal selection' },
+        { role: 'user', content: 'Old question' },
+        { role: 'assistant', content: 'Old answer' },
+        { role: 'user', content: 'Latest question' },
+        { role: 'assistant', tool_calls: [{
+          id: 'read_1', type: 'function',
+          function: { name: 'read_terminal_screen', arguments: '{"scrollback_offset":0}' },
+        }] },
+        { role: 'tool', tool_call_id: 'read_1', content: 'Latest terminal result' },
+      ],
     });
-    const { port } = server.address();
-    const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF1sAAAAASUVORK5CYII=';
-    child.stdin.end(JSON.stringify({
-      url: `http://127.0.0.1:${port}/v1/chat/completions`,
-      apiKey: 'unit-test-key',
-      request: {
-        model: 'demo-model',
-        messages: [
-          { role: 'system', content: 'Describe the image.' },
-          { role: 'user', content: [{ type: 'image_url', image_url: { url: picture } }] },
-        ],
-      },
-    }));
-    let output = '';
-    for await (const chunk of child.stdout) output += chunk;
-    const events = output.trim().split('\n').map(JSON.parse);
-    assert.deepEqual(events, [{ kind: 'delta', text: 'Red' }, { kind: 'done' }]);
+    assert.deepEqual(events.slice(-2), [
+      { kind: 'delta', text: 'Latest result received' }, { kind: 'done' },
+    ]);
+    assert.equal(requests.length, 2);
+    assert.ok(requests[0].messages.some(({ content }) => content === 'Old question'));
+    assert.deepEqual(requests[1].messages.map(({ role }) => role), [
+      'system', 'user', 'user', 'assistant', 'tool',
+    ]);
+    assert.equal(requests[1].messages[1].content, 'Fixed terminal selection');
+    assert.equal(requests[1].messages[2].content, 'Latest question');
+    assert.equal(requests[1].messages[3].tool_calls[0].id, 'read_1');
+    assert.equal(requests[1].messages[4].tool_call_id, 'read_1');
+    requests.length = 0;
+    const oversized = await runWorker(server.address().port, {
+      model: 'demo-model',
+      messages: [{ role: 'user', content: 'Latest question only' }],
+    });
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].path, '/v1/chat/completions');
-    const user = requests[0].body.messages.find((message) => message.role === 'user');
-    assert.equal(user.content.find((part) => part.type === 'image_url').image_url.url, picture);
-    assert.equal(requests[0].body.tools, undefined);
+    assert.deepEqual(oversized.at(-1), { kind: 'context_overflow' });
+
+    requests.length = 0;
+    const longTurn = [{ role: 'user', content: 'Original question' }];
+    for (const id of ['read_a', 'read_b', 'read_c']) {
+      longTurn.push(
+        { role: 'assistant', tool_calls: [{ id, type: 'function', function: {
+          name: 'read_terminal_screen', arguments: '{"scrollback_offset":0}',
+        } }] },
+        { role: 'tool', tool_call_id: id, content: 'Terminal output'.repeat(200) },
+      );
+    }
+    const continued = await runWorker(server.address().port, {
+      model: 'demo-model', messages: longTurn,
+    });
+    assert.equal(continued.at(-1).kind, 'done');
+    assert.equal(requests.length, 2);
+    const compacted = requests[1].messages;
+    assert.equal(compacted[0].content, 'Original question');
+    assert.equal(compacted[1].tool_calls[0].id, 'read_c');
+    assert.equal(compacted[2].tool_call_id, 'read_c');
+    assert.equal(compacted.length, 3);
   } finally {
     server.closeAllConnections();
     server.close();

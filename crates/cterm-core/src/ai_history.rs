@@ -65,6 +65,14 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                 if let Some(calls) = object.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
                         let function = call.get("function").unwrap_or(&Value::Null);
+                        let name = function["name"].as_str().unwrap_or_default();
+                        if name == "read_terminal_screen" {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str("Terminal screen read request. Only a recorded result establishes what was read.");
+                            continue;
+                        }
                         let arguments = function.get("arguments").unwrap_or(&Value::Null);
                         let parsed_arguments = match arguments.as_str() {
                             Some(raw) => serde_json::from_str::<Value>(raw).ok(),
@@ -75,9 +83,10 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                             .and_then(|value| value.get("description"))
                             .and_then(Value::as_str)
                             .unwrap_or_default();
+                        let sends_input = name == "send_terminal_input";
                         let command = parsed_arguments
                             .as_ref()
-                            .and_then(|value| value.get("command"))
+                            .and_then(|value| value.get(if sends_input { "text" } else { "command" }))
                             .and_then(Value::as_str)
                             .unwrap_or_default();
                         if !description.is_empty() || !command.is_empty() {
@@ -85,19 +94,31 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                                 text.push_str("\n\n");
                             }
                             let call_id = call.get("id").and_then(Value::as_str);
-                            if call_id.is_some_and(|id| completed_call_ids.contains(id)) {
+                            let completed = call_id.is_some_and(|id| completed_call_ids.contains(id));
+                            if sends_input {
+                                text.push_str(if completed {
+                                    "Terminal input request (a recorded tool result follows):\n"
+                                } else {
+                                    "Pending terminal input request (delivery is unknown; do not replay automatically):\n"
+                                });
+                            } else if completed {
                                 text.push_str("Command request (a recorded tool result follows; the request alone does not establish success):\n");
                             } else {
                                 text.push_str("Pending command request (execution status is unknown; do not replay automatically):\n");
                             }
                             if !description.is_empty() {
-                                text.push_str("Command description: ");
+                                text.push_str(if sends_input { "Input description: " } else { "Command description: " });
                                 text.push_str(description);
                                 text.push('\n');
                             }
                             if !command.is_empty() {
-                                text.push_str("Command: ");
-                                text.push_str(command);
+                                if sends_input {
+                                    text.push_str("Input: ");
+                                    text.push_str(&json!(command).to_string());
+                                } else {
+                                    text.push_str("Command: ");
+                                    text.push_str(command);
+                                }
                             }
                         }
                     }
@@ -123,7 +144,11 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
                     .as_ref()
                     .and_then(|value| value.get("exitCode"))
                     .and_then(Value::as_i64);
-                let mut text = String::from("Recorded command result");
+                let mut text = String::from(match result.as_ref().and_then(|value| value["tool"].as_str()) {
+                    Some("read_terminal_screen") => "Recorded terminal screen",
+                    Some("send_terminal_input") => "Recorded terminal input result",
+                    _ => "Recorded command result",
+                });
                 if let Some(target) = result
                     .as_ref()
                     .and_then(|value| value.get("terminal"))
@@ -243,6 +268,22 @@ fn validate(json: &str) -> Result<(), String> {
         }
         if object.get("draftImages").is_some_and(|images| !crate::ai::valid_image_list(images)) {
             return Err(error("的图片附件格式无效"));
+        }
+        if let Some(queued_messages) = object.get("queuedMessages") {
+            let queued_messages = queued_messages
+                .as_array()
+                .ok_or_else(|| error("的 queuedMessages 必须是数组"))?;
+            validate_messages(queued_messages)
+                .map_err(|message| error(&format!("的 queuedMessages 无效：{message}")))?;
+            for message in queued_messages {
+                let message = message.as_object().expect("message schema was validated");
+                if message.get("role").and_then(Value::as_str) != Some("user") {
+                    return Err(error("的 queuedMessages 只能包含 user 消息"));
+                }
+                if message.contains_key("tool_call_id") {
+                    return Err(error("的 queuedMessages 不能包含 tool_call_id"));
+                }
+            }
         }
     }
     Ok(())
@@ -395,6 +436,47 @@ mod tests {
         }])
         .to_string();
         validate(&history).unwrap();
+    }
+
+    #[test]
+    fn queued_messages_are_optional_user_messages_and_other_ui_fields_survive() {
+        let record = |queued_messages: Option<Value>| {
+            let mut record = json!({
+                "id": "chat-1",
+                "messages": [],
+                "updatedAt": 1_800_000_000_000_i64,
+                "uiLabel": "kept"
+            });
+            if let Some(queued_messages) = queued_messages {
+                record["queuedMessages"] = queued_messages;
+            }
+            json!([record]).to_string()
+        };
+
+        let old_record = record(None);
+        validate(&old_record).unwrap();
+
+        let queued_record = record(Some(json!([
+            {"role": "user", "content": "first follow-up"},
+            {"role": "user", "content": "second follow-up"}
+        ])));
+        validate(&queued_record).unwrap();
+
+        let dir = temp_dir("queued-messages");
+        let path = dir.join(FILE_NAME);
+        save_to(&path, &queued_record).unwrap();
+        let loaded: Value = serde_json::from_str(&load_from(&path).unwrap()).unwrap();
+        assert_eq!(loaded[0]["queuedMessages"][0]["content"], "first follow-up");
+        assert_eq!(loaded[0]["uiLabel"], "kept");
+
+        for queued_messages in [
+            json!("not an array"),
+            json!([{"role": "assistant", "content": "not queued"}]),
+            json!([{"role": "user", "content": "queued", "tool_call_id": "call-1"}]),
+        ] {
+            assert!(validate(&record(Some(queued_messages))).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

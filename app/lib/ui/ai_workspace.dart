@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show MatrixUtils, SelectedContent;
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
@@ -17,11 +18,15 @@ import '../terminal/terminal_session.dart';
 import '../theme.dart';
 import '../window_control.dart';
 
-typedef _AiTarget = ({int id, String label});
+typedef _AiTarget = ({int id, String label, int tab, Rect bounds});
+
+Map _toolFunction(Map<String, dynamic> message) =>
+    ((message['tool_calls'] as List).single as Map)['function'] as Map;
 
 class _Conversation {
   String id = DateTime.now().microsecondsSinceEpoch.toString();
   final messages = <Map<String, dynamic>>[];
+  final queuedMessages = <Map<String, dynamic>>[];
   String draft = '';
   final draftImages = <String>[];
   String context = '';
@@ -40,12 +45,25 @@ class _Conversation {
   List<_AiTarget>? requestTargets;
   _AiTarget? toolTarget;
   bool executing = false;
-  int toolRounds = 0;
   String? executingCallId;
   int? executingTerminalId;
   String requestContext = '';
   String requestPreset = '';
   bool autoExecute = false;
+
+  bool get hasDraft => draft.trim().isNotEmpty || draftImages.isNotEmpty;
+
+  bool get canSend => hasDraft || (!pending && !executing && queuedMessages.isNotEmpty);
+
+  void queueDraft() {
+    queuedMessages.add({
+      'role': 'user',
+      'content': draft.trim(),
+      if (draftImages.isNotEmpty) 'images': List<String>.of(draftImages),
+    });
+    draft = '';
+    draftImages.clear();
+  }
 }
 
 /// The dock owns conversations so changing its position or hiding it keeps drafts.
@@ -59,6 +77,7 @@ class AiWorkspace extends StatefulWidget {
 
 class _AiWorkspaceState extends State<AiWorkspace> {
   final _conversations = <TerminalSession?, _Conversation>{};
+  final _conversationAnchors = <TerminalTab, TerminalSession>{};
   final _contentKey = GlobalKey();
   final _panelKey = GlobalKey();
   final _dockSize = ValueNotifier<Offset>(const Offset(380, 310));
@@ -105,6 +124,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
 
   void _remember(_Conversation chat) {
     if (chat.messages.isEmpty &&
+        chat.queuedMessages.isEmpty &&
         chat.draft.isEmpty &&
         chat.draftImages.isEmpty &&
         chat.partial.isEmpty &&
@@ -115,6 +135,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     final record = <String, dynamic>{
       'id': chat.id,
       'messages': chat.messages,
+      if (chat.queuedMessages.isNotEmpty) 'queuedMessages': chat.queuedMessages,
       'draft': chat.draft,
       'draftImages': chat.draftImages,
       'context': chat.context,
@@ -154,6 +175,12 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     }
   }
 
+  TerminalSession? _conversationAnchor(AppState app) {
+    final tab = app.activeTab;
+    if (tab is! TerminalTab) return null;
+    return _conversationAnchors.putIfAbsent(tab, () => tab.focused);
+  }
+
   TerminalSession? _sessionFor(_Conversation chat) {
     for (final entry in _conversations.entries) {
       if (identical(entry.value, chat)) return entry.key;
@@ -162,20 +189,26 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   }
 
   List<_AiTarget> _liveTargets() {
-    return [
-      for (final tab in _app!.tabs.whereType<TerminalTab>())
-        for (final session in tab.sessions)
-          if (session.started && !session.exited)
-            (
-              id: session.id,
-              label: tab.sessions.length > 1
-                  ? '${tab.title} · ${session.title}'
-                  : tab.title,
-            ),
-    ];
+    final targets = <_AiTarget>[];
+    for (final (index, tab) in _app!.tabs.indexed) {
+      if (tab is! TerminalTab) continue;
+      for (final MapEntry(key: session, value: bounds) in tab.tree.layout().entries) {
+        if (!session.started || session.exited) continue;
+        final name = session.title.trim().isEmpty ? '#${session.id}' : session.title;
+        targets.add((
+          id: session.id,
+          label: tab.customTitle.isEmpty || tab.customTitle == name
+              ? name
+              : '${tab.customTitle} · $name',
+          tab: index + 1,
+          bounds: bounds,
+        ));
+      }
+    }
+    return targets;
   }
 
-  Future<void> _chooseTargets(_Conversation chat, int defaultId) async {
+  Future<void> _chooseTargets(_Conversation chat, int? defaultId) async {
     final targets = _liveTargets();
     final readyIds = targets.map((target) => target.id).toSet();
     final activeTab = _app!.activeTab;
@@ -184,7 +217,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         for (final session in activeTab.sessions)
           if (readyIds.contains(session.id)) session.id,
     };
-    final selected = Set<int>.of(chat.selectedTargetIds ?? {defaultId})
+    final selected = Set<int>.of(
+      chat.selectedTargetIds ?? {?defaultId},
+    )
       ..retainAll(readyIds);
     final result = await showDialog<Set<int>>(
       context: context,
@@ -221,6 +256,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                   ),
                 ),
           actions: [
+            if (targets.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.pop(context, <int>{}),
+                child: Text(tr('自动选择终端')),
+              ),
             if (splitIds.length > 1)
               TextButton(
                 onPressed: () => update(() {
@@ -246,8 +286,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     );
     if (!mounted || result == null || !_chats.contains(chat)) return;
     _changed(() {
-      chat.selectedTargetIds =
-          result.length == 1 && result.contains(defaultId) ? null : result;
+      chat.selectedTargetIds = result.isEmpty ? null : result;
     });
   }
 
@@ -255,7 +294,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     _saveHistory();
     _changed(() {
       _historyChat = null;
-      final session = AppScope.read(context).activeSession;
+      final session = _conversationAnchor(AppScope.read(context));
       final current = _conversations[session];
       if (current != null &&
           (current.pending || current.executing || current.toolCall != null)) {
@@ -377,6 +416,12 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.draftImages.addAll(
         (record['draftImages'] as List?)?.whereType<String>() ?? const [],
       );
+      final queued = record['queuedMessages'] as List?;
+      if (queued != null) {
+        chat.queuedMessages.addAll(
+          queued.map((message) => Map<String, dynamic>.from(message as Map)),
+        );
+      }
       final partial = record['partial'] as String? ?? '';
       if (partial.isNotEmpty) {
         chat.messages.add({'role': 'assistant', 'content': partial});
@@ -418,12 +463,17 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       }
     });
     if (subscription != null) unawaited(subscription.cancel());
-    if (kind == 'done' && chat.toolCall != null && chat.autoExecute) {
-      final call = (chat.toolCall!['tool_calls'] as List).single as Map;
-      final args =
-          jsonDecode((call['function'] as Map)['arguments'] as String) as Map;
-      // The core policy must explicitly allow this exact command. Unknowns stay ask.
-      if (ai.aiToolCanAutoExecute(command: args['command'] as String)) {
+    if (kind == 'done' && chat.error == null && chat.queuedMessages.isNotEmpty) {
+      _send(chat, queuedOnly: true);
+      return;
+    }
+    if (kind == 'done' && chat.toolCall != null) {
+      final function = _toolFunction(chat.toolCall!);
+      final args = jsonDecode(function['arguments'] as String) as Map;
+      if (function['name'] == 'read_terminal_screen' ||
+          (function['name'] == 'execute_terminal_command' &&
+              chat.autoExecute &&
+              ai.aiToolCanAutoExecute(command: args['command'] as String))) {
         unawaited(_resolveTool(chat, true));
       }
     }
@@ -472,15 +522,17 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     return targets.every((target) => ids.contains(target.id));
   }
 
-  void _send(_Conversation chat, {bool retry = false}) {
+  void _send(_Conversation chat, {bool retry = false, bool queuedOnly = false}) {
     if (!_chats.contains(chat)) return;
-    if (chat.pending ||
-        chat.executing ||
-        chat.toolCall != null ||
-        (!retry && chat.draft.trim().isEmpty && chat.draftImages.isEmpty)) {
+    if (retry && (chat.pending || chat.executing || chat.toolCall != null ||
+        chat.requestMessages == null)) {
       return;
     }
-    if (retry && chat.requestMessages == null) return;
+    if (!retry && !chat.canSend) return;
+    if (chat.pending || chat.executing) {
+      _changed(chat.queueDraft);
+      return;
+    }
     final app = AppScope.read(context);
     final defaultPreset =
         (app.config['ai'] as Map?)?['activePreset'] as String? ?? 'general';
@@ -499,6 +551,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       return;
     }
     _changed(() {
+      // A follow-up takes precedence over an unexecuted tool proposal.
+      _discardPendingTool(chat);
       if (restarted) {
         chat.messages.clear();
         chat.partial = '';
@@ -512,14 +566,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         if (chat.partial.isNotEmpty) {
           chat.messages.add({'role': 'assistant', 'content': chat.partial});
         }
-        chat.messages.add({
-          'role': 'user',
-          'content': chat.draft.trim(),
-          if (chat.draftImages.isNotEmpty)
-            'images': List<String>.of(chat.draftImages),
-        });
-        chat.draft = '';
-        chat.draftImages.clear();
+        if (!queuedOnly && chat.hasDraft) chat.queueDraft();
+        chat.messages.addAll(chat.queuedMessages);
+        chat.queuedMessages.clear();
         chat.requestMessages = chat.messages
             .map(Map<String, dynamic>.of)
             .toList();
@@ -531,17 +580,21 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.terminalTitle = session == null
           ? tr('独立对话')
           : '${session.title} · #${session.id}';
-      chat.requestTargets = targets;
       chat.requestPreset = chat.presetId ?? defaultPreset;
       chat.requestContext = chat.context;
-      chat.toolRounds = 0;
     });
     _startStream(chat);
   }
 
   void _startStream(_Conversation chat) {
-    final targets = chat.requestTargets;
-    if (targets != null && !_targetsAreLive(targets)) {
+    final live = _liveTargets();
+    final selected = chat.selectedTargetIds;
+    final needsTargetList = live.length > 1 ||
+        (live.length == 1 && live.single.id != chat.terminalId);
+    final targets = selected != null
+        ? live.where((target) => selected.contains(target.id)).toList()
+        : (needsTargetList ? live : null);
+    if (selected != null && targets!.length != selected.length) {
       _changed(() => chat.error = _targetsChangedError());
       return;
     }
@@ -550,6 +603,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.error = null;
       chat.status = '';
       chat.pending = true;
+      chat.requestTargets = targets;
     });
     try {
       final id = ai.aiChatPrepare();
@@ -571,7 +625,18 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                   ? null
                   : jsonEncode([
                       for (final target in targets)
-                        {'id': target.id, 'label': target.label},
+                        {
+                          'id': target.id,
+                          'label': target.label,
+                          'tab': target.tab,
+                          'pane': [
+                            target.bounds.left,
+                            target.bounds.top,
+                            target.bounds.width,
+                            target.bounds.height,
+                          ],
+                          if (target.id == chat.terminalId) 'default_target': true,
+                        },
                     ]),
             );
       chat.subscription = stream.listen(
@@ -602,7 +667,6 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                 chat.toolCall = message;
                 chat.toolTarget = target;
                 chat.partial = '';
-                chat.toolRounds++;
               });
             } catch (_) {
               ai.aiChatCancel(requestId: id);
@@ -631,9 +695,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   }
 
   _AiTarget? _targetForTool(_Conversation chat, Map<String, dynamic> message) {
-    final call = (message['tool_calls'] as List).single as Map;
-    final args =
-        jsonDecode((call['function'] as Map)['arguments'] as String) as Map;
+    final args = jsonDecode(_toolFunction(message)['arguments'] as String) as Map;
     final targets = chat.requestTargets;
     if (targets != null) {
       final id = args['terminal_id'];
@@ -642,7 +704,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     }
     final id = chat.terminalId;
     if (id == null || args.containsKey('terminal_id')) return null;
-    return (id: id, label: chat.terminalTitle);
+    return _liveTargets().where((target) => target.id == id).firstOrNull;
   }
 
   void _resetRestarted(TerminalSession session, _Conversation old) {
@@ -675,8 +737,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       return;
     }
     final call = (message['tool_calls'] as List).single as Map;
-    final args =
-        jsonDecode((call['function'] as Map)['arguments'] as String) as Map;
+    final function = call['function'] as Map;
+    final args = jsonDecode(function['arguments'] as String) as Map;
+    final tool = function['name'] as String;
     final callId = call['id'] as String;
     final targetClosed = approve && !_targetsAreLive([target]);
     final canExecute = approve && !targetClosed;
@@ -684,19 +747,38 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.toolCall = null;
       chat.toolTarget = null;
       chat.executing = canExecute;
-      chat.executingCallId = canExecute ? callId : null;
-      chat.executingTerminalId = canExecute ? target.id : null;
-      chat.status = canExecute ? tr('正在执行命令…') : '';
+      chat.executingCallId = canExecute && tool == 'execute_terminal_command'
+          ? callId
+          : null;
+      chat.executingTerminalId = chat.executingCallId == null ? null : target.id;
+      chat.status = canExecute
+          ? switch (tool) {
+              'read_terminal_screen' => tr('正在读取终端…'),
+              'send_terminal_input' => tr('正在发送终端输入…'),
+              _ => tr('正在执行命令…'),
+            }
+          : '';
       chat.error = null;
     });
     String result;
     if (canExecute) {
       try {
-        result = await ai.aiToolExecute(
-          terminalId: target.id,
-          callId: callId,
-          command: args['command'] as String,
-        );
+        result = switch (tool) {
+          'read_terminal_screen' => await ai.aiToolReadScreen(
+            terminalId: target.id,
+            scrollbackOffset: args['scrollback_offset'] as int,
+          ),
+          'send_terminal_input' => await ai.aiToolSendInput(
+            terminalId: target.id,
+            text: args['text'] as String,
+          ),
+          'execute_terminal_command' => await ai.aiToolExecute(
+            terminalId: target.id,
+            callId: callId,
+            command: args['command'] as String,
+          ),
+          _ => throw FormatException(tr('工具调用格式无效')),
+        };
       } catch (error) {
         result = jsonEncode({
           'status': 'error',
@@ -709,20 +791,21 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         'status': targetClosed ? 'closed' : 'denied',
         'output': targetClosed
             ? _targetsChangedError()
+            : tool == 'send_terminal_input'
+            ? tr('用户拒绝操作，输入未发送。')
             : tr('用户拒绝执行，未运行命令。'),
         'exitCode': null,
       });
     }
-    if (chat.requestTargets != null) {
-      result = jsonEncode({
-        ...(jsonDecode(result) as Map<String, dynamic>),
-        'terminal': target.label,
-        'terminalId': target.id,
-      });
-    }
+    result = jsonEncode({
+      ...(jsonDecode(result) as Map<String, dynamic>),
+      'tool': tool,
+      'terminal': target.label,
+      'terminalId': target.id,
+    });
     // Keep a late result in history even after its terminal has closed.
     if (!mounted) return;
-    if (!_conversations.values.contains(chat)) {
+    if (!_chats.contains(chat)) {
       final archived = _history[chat.id];
       if (archived != null) {
         final message = <String, dynamic>{
@@ -763,11 +846,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       if (targetClosed) chat.error = _targetsChangedError();
     });
     if (targetClosed) return;
-    if (chat.toolRounds >= 8) {
-      _changed(() => chat.status = tr('已达到本轮命令上限，请发送新消息继续'));
-      return;
+    if (chat.queuedMessages.isNotEmpty) {
+      _send(chat, queuedOnly: true);
+    } else {
+      _startStream(chat);
     }
-    _startStream(chat);
   }
 
   @override
@@ -789,6 +872,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
+    _conversationAnchors.removeWhere(
+      (tab, session) => !app.tabs.contains(tab) || !tab.sessions.contains(session),
+    );
     final live = app.tabs
         .whereType<TerminalTab>()
         .expand((tab) => tab.sessions)
@@ -811,7 +897,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     var chat =
         _historyChat ??
         _conversations.putIfAbsent(
-          app.activeSession,
+          _conversationAnchor(app),
           () => _Conversation()
             ..presetId =
                 ((app.config['ai'] as Map?)?['activePreset'] as String? ??
@@ -826,9 +912,10 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     }
     final right = (app.config['ai'] as Map?)?['panelPosition'] != 'bottom';
     final selected = chat.selectedTargetIds;
+    final liveTargets = _liveTargets();
     final targetLabels = selected == null
         ? null
-        : _liveTargets()
+        : liveTargets
               .where((target) => selected.contains(target.id))
               .map((target) => target.label)
               .join('、');
@@ -848,8 +935,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           session: session,
           storageError: _storageError,
           onHistory: _showHistory,
-          onChooseTargets: canChooseTargets && session != null
-              ? () => _chooseTargets(chat, session.id)
+          onChooseTargets: canChooseTargets && liveTargets.isNotEmpty
+              ? () => _chooseTargets(chat, session?.id)
               : null,
           targetLabels: targetLabels,
           onNew: chat.pending || chat.executing || chat.toolCall != null
@@ -1052,22 +1139,13 @@ class _AiPanelState extends State<_AiPanel> {
     widget.onChanged();
   }
 
-  bool get _canAttachImages {
-    final chat = widget.chat;
-    return !chat.pending && !chat.executing && chat.toolCall == null;
-  }
-
   Future<void> _pasteClipboardImage(VoidCallback pasteText) async {
-    if (!_canAttachImages) {
-      pasteText();
-      return;
-    }
     final chat = widget.chat;
     final image = await WindowControl.readClipboardImage();
     if (!mounted || widget.chat != chat || !_focus.hasFocus) return;
     if (image == null || image.isEmpty) {
       pasteText();
-    } else if (_canAttachImages) {
+    } else {
       chat.draftImages.add('data:image/png;base64,${base64Encode(image)}');
       widget.onChanged();
     }
@@ -1173,9 +1251,7 @@ class _AiPanelState extends State<_AiPanel> {
             widget.onChanged();
             return KeyEventResult.handled;
           }
-          if (configured &&
-              !chat.pending &&
-              (chat.draft.trim().isNotEmpty || chat.draftImages.isNotEmpty)) {
+          if (configured && chat.canSend) {
             widget.onSend();
           }
           return KeyEventResult.handled;
@@ -1252,6 +1328,7 @@ class _AiPanelState extends State<_AiPanel> {
                         ? null
                         : () {
                             chat.messages.clear();
+                            chat.queuedMessages.clear();
                             chat.error = null;
                             chat.context = '';
                             chat.partial = '';
@@ -1388,7 +1465,7 @@ class _AiPanelState extends State<_AiPanel> {
 
   Widget _transcript(_Conversation chat, bool configured) {
     final colors = AppTheme.of(context);
-    return chat.messages.isEmpty
+    return chat.messages.isEmpty && chat.queuedMessages.isEmpty
         ? _empty(configured)
         : NotificationListener<UserScrollNotification>(
             onNotification: (notification) {
@@ -1399,7 +1476,8 @@ class _AiPanelState extends State<_AiPanel> {
               controller: _scroll,
               padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
               children: [
-                for (final message in chat.messages) _Message(message: message),
+                for (final message in chat.messages)
+                  _Message(key: ObjectKey(message), message: message),
                 if (chat.toolCall != null && !chat.pending) _approvalCard(chat),
                 if (chat.executing)
                   Padding(
@@ -1414,22 +1492,24 @@ class _AiPanelState extends State<_AiPanel> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            tr('正在执行命令…'),
+                            chat.status,
                             style: TextStyle(
                               color: colors.textDim,
                               fontSize: 12,
                             ),
                           ),
                         ),
-                        TextButton(
-                          onPressed: widget.onStop,
-                          child: Text(tr('停止命令')),
-                        ),
+                        if (chat.executingCallId != null)
+                          TextButton(
+                            onPressed: widget.onStop,
+                            child: Text(tr('停止命令')),
+                          ),
                       ],
                     ),
                   ),
                 if (chat.partial.isNotEmpty)
                   _Message(
+                    key: ObjectKey(chat),
                     message: {'role': 'assistant', 'content': chat.partial},
                   ),
                 if (chat.status.isNotEmpty && !chat.executing && !chat.pending)
@@ -1487,6 +1567,17 @@ class _AiPanelState extends State<_AiPanel> {
                       ],
                     ),
                   ),
+                if (chat.queuedMessages.isNotEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Text(
+                      tr('待发送'),
+                      style: TextStyle(fontSize: 11, color: colors.textDim),
+                    ),
+                  ),
+                  for (final message in chat.queuedMessages)
+                    _Message(key: ObjectKey(message), message: message),
+                ],
                 if (!chat.pending &&
                     !chat.executing &&
                     chat.toolCall == null &&
@@ -1622,7 +1713,7 @@ class _AiPanelState extends State<_AiPanel> {
                       _button(
                         Icons.image_outlined,
                         tr('添加图片'),
-                        _canAttachImages ? _attachImages : null,
+                        _attachImages,
                       ),
                       Expanded(
                         child: Text(
@@ -1632,32 +1723,20 @@ class _AiPanelState extends State<_AiPanel> {
                           style: TextStyle(fontSize: 10, color: colors.textDim),
                         ),
                       ),
+                      if (chat.pending || chat.executingCallId != null)
+                        _button(
+                          Icons.stop,
+                          tr(chat.pending ? '停止生成' : '停止命令'),
+                          () {
+                            widget.onStop();
+                            _focus.requestFocus();
+                          },
+                        ),
                       IconButton.filled(
-                        tooltip: tr(
-                          chat.executing
-                              ? '停止命令'
-                              : chat.pending
-                              ? '停止生成'
-                              : '发送',
-                        ),
+                        tooltip: tr('发送'),
                         visualDensity: VisualDensity.compact,
-                        icon: Icon(
-                          chat.pending || chat.executing
-                              ? Icons.stop
-                              : Icons.arrow_upward,
-                          size: 17,
-                        ),
-                        onPressed: chat.pending || chat.executing
-                            ? () {
-                                widget.onStop();
-                                _focus.requestFocus();
-                              }
-                            : configured &&
-                                  chat.toolCall == null &&
-                                  (chat.draft.trim().isNotEmpty ||
-                                      chat.draftImages.isNotEmpty)
-                            ? widget.onSend
-                            : null,
+                        icon: const Icon(Icons.arrow_upward, size: 17),
+                        onPressed: configured && chat.canSend ? widget.onSend : null,
                       ),
                     ],
                   ),
@@ -1761,10 +1840,10 @@ class _AiPanelState extends State<_AiPanel> {
 
   Widget _approvalCard(_Conversation chat) {
     final colors = AppTheme.of(context);
-    final call = (chat.toolCall!['tool_calls'] as List).single as Map;
-    final args =
-        jsonDecode((call['function'] as Map)['arguments'] as String) as Map;
-    final command = args['command'] as String;
+    final function = _toolFunction(chat.toolCall!);
+    final args = jsonDecode(function['arguments'] as String) as Map;
+    final sendsInput = function['name'] == 'send_terminal_input';
+    final command = sendsInput ? jsonEncode(args['text']) : args['command'] as String;
     final description = args['description'] as String? ?? '';
     final target = chat.toolTarget;
     final title = target != null && chat.requestTargets != null
@@ -1783,7 +1862,10 @@ class _AiPanelState extends State<_AiPanel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            tr('确认在「{terminal}」执行？', {'terminal': title}),
+            tr(
+              sendsInput ? '确认向「{terminal}」发送输入？' : '确认在「{terminal}」执行？',
+              {'terminal': title},
+            ),
             style: TextStyle(
               color: colors.text,
               fontWeight: FontWeight.w600,
@@ -1799,7 +1881,7 @@ class _AiPanelState extends State<_AiPanel> {
             const SizedBox(height: 8),
           ],
           Text(
-            tr('待执行命令'),
+            tr(sendsInput ? '待发送输入（转义显示）' : '待执行命令'),
             style: TextStyle(color: colors.textDim, fontSize: 11),
           ),
           Container(
@@ -1826,7 +1908,11 @@ class _AiPanelState extends State<_AiPanel> {
             ),
           ),
           Text(
-            tr('请确认目标终端处于 shell 提示符。执行输出将发送给 AI 继续分析。'),
+            tr(
+              sendsInput
+                  ? '输入会发给目标终端当前运行的程序。'
+                  : '请确认目标终端处于 shell 提示符。执行输出将发送给 AI 继续分析。',
+            ),
             style: TextStyle(color: colors.textDim, fontSize: 11, height: 1.5),
           ),
           const SizedBox(height: 10),
@@ -1836,7 +1922,7 @@ class _AiPanelState extends State<_AiPanel> {
               FilledButton.icon(
                 onPressed: () => widget.onToolDecision(true),
                 icon: const Icon(Icons.play_arrow, size: 16),
-                label: Text(tr('确认执行')),
+                label: Text(tr(sendsInput ? '确认发送' : '确认执行')),
               ),
               TextButton(
                 onPressed: () => widget.onToolDecision(false),
@@ -2025,27 +2111,45 @@ class _AiPanelState extends State<_AiPanel> {
       );
 }
 
-class _Message extends StatelessWidget {
-  const _Message({required this.message});
+class _Message extends StatefulWidget {
+  const _Message({super.key, required this.message});
   final Map<String, dynamic> message;
+
+  @override
+  State<_Message> createState() => _MessageState();
+}
+
+class _MessageState extends State<_Message> {
+  final _selection = _MessageSelectionDelegate();
+
+  @override
+  void dispose() {
+    _selection.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = AppTheme.of(context);
+    final message = widget.message;
     final user = message['role'] == 'user';
     if (message['role'] == 'tool') {
       return _toolResult(context);
     }
     var content = message['content'] as String? ?? '';
     if (message['tool_calls'] is List) {
-      final call = (message['tool_calls'] as List).single as Map;
-      final args =
-          jsonDecode((call['function'] as Map)['arguments'] as String) as Map;
-      content +=
-          '\n\n${args['description'] ?? ''}\n\n```shell\n${args['command']}\n```';
+      final function = _toolFunction(message);
+      final args = jsonDecode(function['arguments'] as String) as Map;
+      if (function['name'] == 'read_terminal_screen') {
+        content += '\n\n${tr('读取终端屏幕')}';
+      } else {
+        final input = function['name'] == 'send_terminal_input';
+        final value = input ? jsonEncode(args['text']) : args['command'];
+        content += '\n\n${args['description'] ?? ''}\n\n```\n$value\n```';
+      }
     }
     final blocks = content.split('```');
-    return Container(
+    final body = Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: EdgeInsets.all(user ? 10 : 0),
       decoration: user
@@ -2057,11 +2161,13 @@ class _Message extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Text(
-              user ? tr('你') : tr('AI 助手'),
-              style: TextStyle(fontSize: 10, color: colors.textDim),
+          SelectionContainer.disabled(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                user ? tr('你') : tr('AI 助手'),
+                style: TextStyle(fontSize: 10, color: colors.textDim),
+              ),
             ),
           ),
           for (var index = 0; index < blocks.length; index++)
@@ -2069,7 +2175,7 @@ class _Message extends StatelessWidget {
               if (index.isOdd)
                 _code(context, blocks[index])
               else if (user)
-                SelectableText(
+                Text(
                   blocks[index].trim(),
                   style: TextStyle(
                     fontSize: 13,
@@ -2080,7 +2186,6 @@ class _Message extends StatelessWidget {
               else
                 MarkdownBody(
                   data: blocks[index].trim(),
-                  selectable: true,
                   imageBuilder: (uri, title, alt) =>
                       Text(alt ?? uri.toString()),
                   styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context))
@@ -2126,11 +2231,14 @@ class _Message extends StatelessWidget {
         ],
       ),
     );
+    return SelectionArea(
+      child: SelectionContainer(delegate: _selection, child: body),
+    );
   }
 
   Widget _toolResult(BuildContext context) {
     final colors = AppTheme.of(context);
-    final result = jsonDecode(message['content'] as String) as Map;
+    final result = jsonDecode(widget.message['content'] as String) as Map;
     final code = result['exitCode'];
     final status = result['status'] as String? ?? 'unknown';
     final terminal = result['terminal'];
@@ -2138,7 +2246,7 @@ class _Message extends StatelessWidget {
     final statusText = switch (status) {
       'denied' => tr('已拒绝执行'),
       'error' => tr('执行失败'),
-      'timeout' => tr('执行超时，命令可能仍在运行'),
+      'timeout' => tr('执行超时，命令可能仍在运行。可在目标终端继续操作。'),
       'closed' => tr('终端已断开，执行结果未知'),
       _ => tr('执行结果未知'),
     };
@@ -2151,9 +2259,13 @@ class _Message extends StatelessWidget {
           initiallyExpanded: true,
           tilePadding: const EdgeInsets.symmetric(horizontal: 10),
           title: Text(
-            code == null
-                ? tr('执行状态：{status}', {'status': statusText})
-                : tr('命令退出码：{code}', {'code': code}),
+            switch (status) {
+              'screen' => tr('终端屏幕'),
+              'sent' => tr('已发送终端输入'),
+              _ => code == null
+                  ? tr('执行状态：{status}', {'status': statusText})
+                  : tr('命令退出码：{code}', {'code': code}),
+            },
             style: TextStyle(fontSize: 11, color: colors.textDim),
           ),
           subtitle: terminal is String
@@ -2211,24 +2323,26 @@ class _Message extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Icon(Icons.code, size: 13, color: colors.textDim),
-              const Spacer(),
-              TextButton.icon(
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: code));
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text(tr('已复制'))));
-                  }
-                },
-                icon: const Icon(Icons.copy, size: 12),
-                label: Text(tr('复制'), style: const TextStyle(fontSize: 10)),
-              ),
-            ],
+          SelectionContainer.disabled(
+            child: Row(
+              children: [
+                Icon(Icons.code, size: 13, color: colors.textDim),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: code));
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context)
+                          .showSnackBar(SnackBar(content: Text(tr('已复制'))));
+                    }
+                  },
+                  icon: const Icon(Icons.copy, size: 12),
+                  label: Text(tr('复制'), style: const TextStyle(fontSize: 10)),
+                ),
+              ],
+            ),
           ),
-          SelectableText(
+          Text(
             code,
             style: TextStyle(
               fontSize: 12,
@@ -2240,6 +2354,32 @@ class _Message extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class _MessageSelectionDelegate extends StaticSelectionContainerDelegate {
+  @override
+  SelectedContent? getSelectedContent() {
+    final text = StringBuffer();
+    Rect? previousLine;
+    for (final selectable in selectables) {
+      final selected = selectable.getSelectedContent();
+      if (selected == null || selected.plainText.isEmpty) continue;
+
+      // Flutter concatenates fragments. Keep the line break between blocks
+      // while leaving fragments on the same line adjacent.
+      final rects = selectable.value.selectionRects;
+      if (rects.isNotEmpty) {
+        final transform = selectable.getTransformTo(null);
+        final firstLine = MatrixUtils.transformRect(transform, rects.first);
+        if (previousLine != null && firstLine.center.dy >= previousLine.bottom) {
+          text.write('\n\n');
+        }
+        previousLine = MatrixUtils.transformRect(transform, rects.last);
+      }
+      text.write(selected.plainText);
+    }
+    return text.isEmpty ? null : SelectedContent(plainText: text.toString());
   }
 }
 

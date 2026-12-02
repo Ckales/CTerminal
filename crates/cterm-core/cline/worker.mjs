@@ -5,13 +5,14 @@ const emit = (kind, fields = {}) =>
   process.stdout.write(JSON.stringify({ kind, ...fields }) + '\n');
 
 function toAgentMessages(messages) {
+  const toolNames = new Map();
   return messages.filter((message) => message.role !== 'system').map((message, index) => {
     const content = [];
     if (message.role === 'tool') {
       content.push({
         type: 'tool-result',
         toolCallId: message.tool_call_id,
-        toolName: 'execute_terminal_command',
+        toolName: toolNames.get(message.tool_call_id),
         output: message.content,
       });
     } else {
@@ -27,6 +28,7 @@ function toAgentMessages(messages) {
         }
       }
       for (const call of message.tool_calls ?? []) {
+        toolNames.set(call.id, call.function.name);
         content.push({
           type: 'tool-call',
           toolCallId: call.id,
@@ -68,6 +70,43 @@ function needsResponses(status, error) {
     error.message.includes('use /v1/responses');
 }
 
+// Use the SDK's context reserve and image estimate; measure text in UTF-8 for terminal output.
+const OUTPUT_RESERVE_TOKENS = 1024;
+const ESTIMATED_IMAGE_TOKENS = 1600;
+
+function estimateTokens(value) {
+  let images = 0;
+  const text = JSON.stringify(value, (_, item) => {
+    if (item?.type !== 'image') return item;
+    images++;
+    return { ...item, image: '' };
+  });
+  return Math.ceil(Buffer.byteLength(text) / 3) + images * ESTIMATED_IMAGE_TOKENS;
+}
+
+function projectHistory(history, tokenEstimates, budget) {
+  let keepFrom = history.length;
+  let tokens = 0;
+  for (let index = history.length - 1; index >= 0; index--) {
+    tokens += tokenEstimates[index];
+    if (tokens > budget) break;
+    if (index === 0 || history[index].role === 'user') keepFrom = index;
+  }
+  if (keepFrom < history.length) return history.slice(keepFrom);
+
+  // When the active turn fills the window, keep its question and recent complete tool pairs.
+  const latestUser = history.findLastIndex(({ role }) => role === 'user');
+  tokens = latestUser >= 0 ? tokenEstimates[latestUser] : 0;
+  for (let index = history.length - 1; index > latestUser; index--) {
+    tokens += tokenEstimates[index];
+    if (history[index].role === 'tool') continue;
+    if (keepFrom < history.length && tokens > budget) break;
+    keepFrom = index;
+  }
+  const tail = history.slice(keepFrom);
+  return latestUser >= 0 ? [history[latestUser], ...tail] : tail;
+}
+
 async function runTurn(baseUrl, apiKey, request, responses) {
   const providerId = responses ? 'openai-native' : 'openai-compatible';
   const initialMessages = toAgentMessages(request.messages);
@@ -84,45 +123,77 @@ async function runTurn(baseUrl, apiKey, request, responses) {
   let emittedText = false;
   let switchProtocol = false;
   const configuredOrigin = new URL(baseUrl).origin;
-  const gateway = createGateway({
-    providerConfigs: [{
-      providerId,
-      baseUrl,
-      apiKey,
-      models: hasImages ? [{
-        id: request.model,
-        name: request.model,
-        capabilities: ['text', 'tools', 'images'],
-        modalities: { input: ['text', 'image'], output: ['text'] },
-      }] : undefined,
-      fetch: async (input, options) => {
-        const address = new URL(input instanceof Request ? input.url : input);
-        if (address.origin !== configuredOrigin) throw new Error('Unexpected AI service address.');
-        const response = await fetch(input, {
-          ...options,
-          redirect: 'error',
+  const gateway = createGateway();
+  const catalogModel = gateway.listModels(providerId).find(({ id }) => id === request.model);
+  const inputBudget = Math.min(
+    catalogModel?.maxInputTokens ?? Infinity,
+    catalogModel?.contextWindow ? catalogModel.contextWindow - OUTPUT_RESERVE_TOKENS : Infinity,
+  );
+  gateway.configureProvider({
+    providerId,
+    baseUrl,
+    apiKey,
+    models: hasImages ? [{
+      ...catalogModel,
+      id: request.model,
+      name: catalogModel?.name ?? request.model,
+      capabilities: [...new Set([...(catalogModel?.capabilities ?? []), 'text', 'tools', 'images'])],
+      modalities: { input: ['text', 'image'], output: ['text'] },
+    }] : undefined,
+    fetch: async (input, options) => {
+      const address = new URL(input instanceof Request ? input.url : input);
+      if (address.origin !== configuredOrigin) throw new Error('Unexpected AI service address.');
+      const fetchOptions = { ...options, redirect: 'error' };
+      // Preserve the host's tool setting after either SDK provider serializes its request.
+      if (tools.length > 0 && typeof request.parallel_tool_calls === 'boolean' &&
+          fetchOptions.method === 'POST' && typeof fetchOptions.body === 'string') {
+        const body = JSON.parse(fetchOptions.body);
+        body.parallel_tool_calls = request.parallel_tool_calls;
+        fetchOptions.body = JSON.stringify(body);
+      }
+      const response = await fetch(input, fetchOptions);
+      if (!response.ok) {
+        const details = await errorDetails(response.clone());
+        emit('http_error', {
+          status: response.status,
+          requestId: response.headers.get('x-request-id') ?? response.headers.get('request-id'),
+          type: details.type,
+          code: details.code,
+          param: details.param,
         });
-        if (!response.ok) {
-          const details = await errorDetails(response.clone());
-          emit('http_error', {
-            status: response.status,
-            requestId: response.headers.get('x-request-id') ?? response.headers.get('request-id'),
-            type: details.type,
-            code: details.code,
-            param: details.param,
-          });
-          switchProtocol ||= tools.length > 0 && needsResponses(response.status, details);
-        }
-        return response;
-      },
-    }],
+        switchProtocol ||= tools.length > 0 && needsResponses(response.status, details);
+      }
+      return response;
+    },
   });
+  const prefixCount = request.contextPrefixMessages ?? 0;
+  let preparedMessages;
+  const reasoning = request.reasoningEffort === 'none'
+    ? { enabled: false }
+    : request.reasoningEffort ? { effort: request.reasoningEffort } : undefined;
   const agent = new Agent({
-    model: gateway.createAgentModel({ providerId, modelId: request.model }),
+    model: gateway.createAgentModel({ providerId, modelId: request.model }, { reasoning }),
     systemPrompt: request.messages.find((message) => message.role === 'system')?.content,
     initialMessages,
     tools,
     maxIterations: 1,
+    prepareTurn({ messages, systemPrompt, tools: turnTools, overflowRecovery }) {
+      // The SDK may also call this hook after truncating a response. Avoid replaying text already streamed.
+      if (overflowRecovery && emittedText) return;
+      if (!overflowRecovery && !Number.isFinite(inputBudget)) return;
+
+      const prefix = messages.slice(0, prefixCount);
+      const budget = inputBudget - estimateTokens({ systemPrompt, tools: turnTools, messages: prefix });
+      const history = (overflowRecovery ? preparedMessages ?? messages : messages).slice(prefixCount);
+      const tokenEstimates = history.map((message) => estimateTokens(message));
+      const turnBudget = overflowRecovery
+        ? Math.min(budget, Math.floor(tokenEstimates.reduce((total, tokens) => total + tokens, 0) / 2))
+        : budget;
+      const projected = projectHistory(history, tokenEstimates, turnBudget);
+      if (projected.length === history.length) return;
+      preparedMessages = [...prefix, ...projected];
+      return { messages: preparedMessages };
+    },
     hooks: {
       afterModel({ assistantMessage, finishReason }) {
         const calls = assistantMessage.content.filter((part) => part.type === 'tool-call');
@@ -163,7 +234,7 @@ async function runTurn(baseUrl, apiKey, request, responses) {
     return true;
   }
   if (!responses && !emittedText && switchProtocol) return false;
-  emit('error');
+  emit(agent.snapshot().lastErrorClass === 'context_window_exceeded' ? 'context_overflow' : 'error');
   return true;
 }
 

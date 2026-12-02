@@ -67,6 +67,22 @@ Future<String> aiToolExecute({
   command: command,
 );
 
+Future<String> aiToolReadScreen({
+  required int terminalId,
+  required int scrollbackOffset,
+}) => RustLib.instance.api.crateApiAiAiToolReadScreen(
+  terminalId: terminalId,
+  scrollbackOffset: scrollbackOffset,
+);
+
+Future<String> aiToolSendInput({
+  required int terminalId,
+  required String text,
+}) => RustLib.instance.api.crateApiAiAiToolSendInput(
+  terminalId: terminalId,
+  text: text,
+);
+
 bool aiToolCanAutoExecute({required String command}) =>
     RustLib.instance.api.crateApiAiAiToolCanAutoExecute(command: command);
 

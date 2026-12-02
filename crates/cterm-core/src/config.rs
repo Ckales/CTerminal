@@ -62,6 +62,8 @@ impl Default for Config {
 pub struct AiSettings {
     pub base_url: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<AiReasoningEffort>,
     pub panel_position: AiPanelPosition,
     pub system_prompt: String,
     pub prompt_presets: Vec<AiPromptPreset>,
@@ -73,12 +75,25 @@ impl Default for AiSettings {
         Self {
             base_url: String::new(),
             model: String::new(),
+            reasoning_effort: None,
             panel_position: AiPanelPosition::Right,
             system_prompt: String::new(),
             prompt_presets: default_ai_prompt_presets(),
             active_preset: "general".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1223,6 +1238,36 @@ mod tests {
         invalid_save.ai.prompt_presets.clear();
         assert!(save_to(&path, &invalid_save).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn ai_reasoning_effort_is_optional_and_uses_sdk_values() {
+        let old =
+            parse(r#"{"ai":{"baseUrl":"https://api.example.com/v1","model":"demo"}}"#).unwrap();
+        assert_eq!(old.ai.reasoning_effort, None);
+        let old_json = serde_json::to_value(&old).unwrap();
+        let old_ai = old_json["ai"].as_object().unwrap();
+        assert!(!old_ai.contains_key("reasoningEffort"));
+        assert_eq!(old_ai["baseUrl"], "https://api.example.com/v1");
+        assert_eq!(old_ai["model"], "demo");
+
+        for (effort, wire_value) in [
+            (AiReasoningEffort::None, "none"),
+            (AiReasoningEffort::Minimal, "minimal"),
+            (AiReasoningEffort::Low, "low"),
+            (AiReasoningEffort::Medium, "medium"),
+            (AiReasoningEffort::High, "high"),
+            (AiReasoningEffort::XHigh, "xhigh"),
+            (AiReasoningEffort::Max, "max"),
+        ] {
+            let json = format!(r#"{{"ai":{{"reasoningEffort":"{wire_value}"}}}}"#);
+            let config = parse(&json).unwrap();
+            assert_eq!(config.ai.reasoning_effort, Some(effort));
+
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["ai"]["reasoningEffort"], wire_value);
+        }
+        assert!(parse(r#"{"ai":{"reasoningEffort":"invalid"}}"#).is_err());
     }
 
     #[test]

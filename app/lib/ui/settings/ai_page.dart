@@ -8,6 +8,18 @@ import '../../src/rust/api/ai.dart' as ai;
 import '../../theme.dart';
 import 'widgets.dart';
 
+const _serviceDefaultReasoningEffort = 'service-default';
+const _reasoningEffortOptions = <String, String>{
+  _serviceDefaultReasoningEffort: '服务默认',
+  'none': '关闭推理',
+  'minimal': '最低',
+  'low': '低',
+  'medium': '中',
+  'high': '高',
+  'xhigh': '超高',
+  'max': '最高',
+};
+
 class AiPage extends StatefulWidget {
   const AiPage({super.key});
 
@@ -22,6 +34,7 @@ class _AiPageState extends State<AiPage> {
   late final TextEditingController _systemPrompt;
   late final TextEditingController _presetName;
   late final TextEditingController _presetPrompt;
+  late String _reasoningEffort;
   late final List<Map<String, String>> _presets;
   String _activePreset = '';
   bool _busy = false;
@@ -40,6 +53,8 @@ class _AiPageState extends State<AiPage> {
     final config = _aiConfig(app);
     _baseUrl = TextEditingController(text: config['baseUrl'] as String? ?? '');
     _model = TextEditingController(text: config['model'] as String? ?? '');
+    _reasoningEffort =
+        config['reasoningEffort'] as String? ?? _serviceDefaultReasoningEffort;
     _apiKey = TextEditingController();
     _systemPrompt = TextEditingController(
       text: config['systemPrompt'] as String? ?? '',
@@ -163,6 +178,11 @@ class _AiPageState extends State<AiPage> {
             config['ai'] as Map<String, dynamic>? ?? <String, dynamic>{};
         values['baseUrl'] = _baseUrl.text.trim();
         values['model'] = _model.text.trim();
+        if (_reasoningEffort == _serviceDefaultReasoningEffort) {
+          values.remove('reasoningEffort');
+        } else {
+          values['reasoningEffort'] = _reasoningEffort;
+        }
         _capturePresetEdits();
         values['systemPrompt'] = _systemPrompt.text;
         values['promptPresets'] = [
@@ -326,6 +346,20 @@ class _AiPageState extends State<AiPage> {
         final width = constraints.maxWidth.isFinite
             ? constraints.maxWidth
             : 900.0;
+        const reasoningHelp = '默认由服务决定，支持的档位取决于模型';
+        final reasoningControl = SizedBox(
+          width: compact ? double.infinity : 300,
+          child: ChoiceDropdown(
+            value: _reasoningEffort,
+            options: _reasoningEffortOptions,
+            onChanged: _busy
+                ? (_) {}
+                : (value) {
+                    _reasoningEffort = value;
+                    _markDirty();
+                  },
+          ),
+        );
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -439,6 +473,34 @@ class _AiPageState extends State<AiPage> {
                               hint: '模型名称',
                               compact: compact,
                             ),
+                            compact
+                                ? Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        tr('推理强度'),
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          color: colors.text,
+                                        ),
+                                      ),
+                                      Text(
+                                        tr(reasoningHelp),
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: colors.textDim,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      reasoningControl,
+                                    ],
+                                  )
+                                : SettingRow(
+                                    label: '推理强度',
+                                    help: reasoningHelp,
+                                    control: reasoningControl,
+                                  ),
                             field(
                               label: 'API Key',
                               help: '密钥安全保存在系统凭据存储中，不会写入配置文件',

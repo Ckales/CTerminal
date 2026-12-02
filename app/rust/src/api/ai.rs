@@ -123,10 +123,6 @@ pub async fn ai_agent_stream(
             return Err(error);
         }
     };
-    let Some(anchor) = crate::api::terminal::session_by_id(terminal_id) else {
-        cterm_core::ai::discard_chat(request_id);
-        return Err(cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"));
-    };
     let explicit_targets = match targets_json
         .as_deref()
         .map(cterm_core::ai::parse_terminal_targets)
@@ -138,36 +134,28 @@ pub async fn ai_agent_stream(
             return Err(error);
         }
     };
-    let tools_enabled = if let Some(targets) = &explicit_targets {
-        for target in targets {
-            let Some(session) = crate::api::terminal::session_by_id(target.id) else {
-                cterm_core::ai::discard_chat(request_id);
-                return Err(cterm_core::i18n::tr("所选目标终端已关闭或不存在，请重新选择"));
-            };
-            if session.ai_capability().is_none() {
-                cterm_core::ai::discard_chat(request_id);
-                return Err(cterm_core::i18n::tr(
-                    "所选目标终端当前无法执行命令（尚未就绪或不支持此操作），请等待就绪或重新选择",
-                ));
-            }
-        }
-        true
-    } else {
-        anchor.ai_capability().is_some()
+    let has_terminal = match &explicit_targets {
+        Some(targets) => targets
+            .iter()
+            .all(|target| crate::api::terminal::session_by_id(target.id).is_some()),
+        None => crate::api::terminal::session_by_id(terminal_id).is_some(),
     };
+    if !has_terminal {
+        cterm_core::ai::discard_chat(request_id);
+        return Err(cterm_core::i18n::tr("所选目标终端已关闭或不存在，请重新选择"));
+    }
     let normalized_targets = explicit_targets
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
         .map_err(|_| cterm_core::i18n::tr("目标终端列表无效"))?;
-    drop(anchor);
     let result = cterm_core::ai::stream_cline(
         request_id,
         &config.ai,
         &preset_id,
         &messages_json,
         &context,
-        tools_enabled,
+        true,
         normalized_targets.as_deref(),
         |event| {
             let (kind, text) = match event {
@@ -213,6 +201,19 @@ pub fn ai_tool_execute(
     crate::api::terminal::session_by_id(terminal_id)
         .ok_or_else(|| cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"))?
         .ai_execute(&call_id, &command)
+}
+
+pub fn ai_tool_read_screen(terminal_id: u32, scrollback_offset: u32) -> Result<String, String> {
+    crate::api::terminal::session_by_id(terminal_id)
+        .ok_or_else(|| cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"))?
+        .ai_read_screen(scrollback_offset)
+}
+
+pub fn ai_tool_send_input(terminal_id: u32, text: String) -> Result<String, String> {
+    crate::api::terminal::session_by_id(terminal_id)
+        .ok_or_else(|| cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"))?
+        .ai_send_input(&text)?;
+    Ok(serde_json::json!({"status": "sent", "output": ""}).to_string())
 }
 
 #[frb(sync)]

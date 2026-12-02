@@ -111,6 +111,9 @@ where
             }
             Some("done") => return Ok(ChatStreamOutcome::Completed),
             Some("invalid_tool") => return Err(tr("AI 工具调用格式无效")),
+            Some("context_overflow") => {
+                return Err(tr("AI 请求超过模型上下文限制，请缩短当前消息或减少附件"));
+            }
             Some("http_error") => {
                 let Some(status) = event["status"].as_u64().and_then(|v| u16::try_from(v).ok())
                 else {

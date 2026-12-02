@@ -177,7 +177,7 @@ pub struct Session {
     anchor: Mutex<Option<CommandAnchor>>,
     ai_execution: Mutex<Option<AiExecution>>,
     ai_changed: Condvar,
-    /// Orders user input against AI command injection and blocks user input while capture runs.
+    /// Orders terminal input against AI command injection.
     ai_write_gate: Mutex<()>,
     closed: AtomicBool,
 }
@@ -475,15 +475,28 @@ impl Session {
 
     pub fn write(&self, data: &[u8]) {
         let _gate = self.ai_write_gate.lock().unwrap();
-        self.write_with_gate(data);
+        self.write_with_gate(data, false);
     }
 
-    fn write_with_gate(&self, data: &[u8]) {
-        if self.ai_execution.lock().unwrap().is_some() {
+    fn write_with_gate(&self, data: &[u8], user_input: bool) {
+        let execution = self.ai_execution.lock().unwrap();
+        let running = execution.as_ref().filter(|active| !active.done);
+        let waiting = running.is_some_and(|active| !active.detached);
+        let track_command = running.is_none();
+        drop(execution);
+        if waiting {
             if data == [0x03] {
                 let _ = self.write_transport(data);
             }
             return;
+        }
+        if user_input {
+            if self.scroll_on_input {
+                self.scroll_to_bottom_if_needed();
+            }
+            if track_command {
+                self.track_command(data);
+            }
         }
         // ZMODEM 传输期间键盘、鼠标、粘贴都不能进线路（会破坏协议）；Ctrl-C 取消传输
         if self.zmodem_active.load(Ordering::Acquire) {
@@ -516,17 +529,7 @@ impl Session {
     /// 用户输入：输入前滚回底部
     pub fn input(&self, data: &[u8]) {
         let _gate = self.ai_write_gate.lock().unwrap();
-        if self.ai_execution.lock().unwrap().is_some() {
-            if data == [0x03] {
-                let _ = self.write_transport(data);
-            }
-            return;
-        }
-        if self.scroll_on_input {
-            self.scroll_to_bottom_if_needed();
-        }
-        self.track_command(data);
-        self.write_with_gate(data);
+        self.write_with_gate(data, true);
     }
 
     /// 第一次按键记下命令起点；回车时把起点到行尾的文字记进历史。
@@ -786,9 +789,61 @@ impl Session {
         transport.ai_shell_capability()
     }
 
+    /// Read a page from the live screen or scrollback without changing the user viewport.
+    pub fn ai_read_screen(&self, scrollback_offset: u32) -> Result<String, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(crate::i18n::tr("终端会话已结束"));
+        }
+        let term = self.term.lock();
+        let history_size = term.history_size();
+        let offset = (scrollback_offset as usize).min(history_size) as i32;
+        let start = Point::new(Line(-offset), Column(0));
+        let end = Point::new(Line(term.bottommost_line().0 - offset), term.last_column());
+        Ok(serde_json::json!({
+            "status": "screen",
+            "output": term.bounds_to_string(start, end),
+            "scrollbackOffset": offset,
+            "historySize": history_size,
+            "screenRows": term.screen_lines(),
+        })
+        .to_string())
+    }
+
+    /// Send exactly the user-confirmed bytes through this session's connection.
+    pub fn ai_send_input(&self, text: &str) -> Result<(), String> {
+        let _gate = self.ai_write_gate.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(crate::i18n::tr("终端会话已结束"));
+        }
+        if self.zmodem_active.load(Ordering::Acquire) {
+            return Err(crate::i18n::tr("ZMODEM 传输期间不能发送 AI 输入"));
+        }
+        let execution = self.ai_execution.lock().unwrap();
+        let running = execution.as_ref().filter(|active| !active.done);
+        if running.is_some_and(|active| !active.detached) {
+            return Err(crate::i18n::tr("该终端会话已有命令执行中"));
+        }
+        let track_command = running.is_none();
+        drop(execution);
+        if track_command {
+            self.track_command(text.as_bytes());
+        }
+        self.write_transport(text.as_bytes())
+            .map_err(|error| crate::trf!("发送终端输入失败：{error}", error = error))
+    }
+
     /// Execute a user-confirmed command through this session's existing shell/connection.
-    /// A timed-out call remains exclusive until its marker arrives or the session closes.
+    /// A timed-out call blocks new AI commands until its marker arrives or the session closes.
     pub fn ai_execute(&self, call_id: &str, command: &str) -> Result<String, String> {
+        self.ai_execute_with_timeout(call_id, command, crate::ai_terminal::EXECUTION_TIMEOUT)
+    }
+
+    fn ai_execute_with_timeout(
+        &self,
+        call_id: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         if call_id.trim().is_empty() {
             return Err(crate::i18n::tr("调用 ID 不能为空"));
         }
@@ -855,7 +910,7 @@ impl Session {
         drop(execution);
         drop(_gate);
 
-        let deadline = std::time::Instant::now() + crate::ai_terminal::EXECUTION_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut execution = self.ai_execution.lock().unwrap();
         loop {
             let Some(active) = execution.as_mut() else {
@@ -879,6 +934,7 @@ impl Session {
             }
             let now = std::time::Instant::now();
             if now >= deadline {
+                // Return input to the operator while continuing to watch for the end marker.
                 active.detached = true;
                 return Ok(crate::ai_terminal::result_json(&active.capture, "timeout"));
             }
@@ -1231,6 +1287,14 @@ mod tests {
         fn line_editor_ready(&self) -> bool {
             true
         }
+
+        fn ai_shell_capability(&self) -> Option<String> {
+            Some("test shell".into())
+        }
+
+        fn ai_shell_ready(&self) -> bool {
+            true
+        }
     }
 
     const SIZE: WinSize = WinSize {
@@ -1408,6 +1472,70 @@ mod tests {
         // 光标位置查询（DSR 6）由内核应答，经 Listener 写回连接
         harness.feed("ab\x1b[6n");
         assert_eq!(harness.take_written(), b"\x1b[1;3R");
+    }
+
+    #[test]
+    fn ai_terminal_io_uses_that_session_and_leaves_the_viewport_in_place() {
+        let first = Harness::new();
+        let second = Harness::new();
+        for index in 0..20 {
+            second.feed(&format!("second-{index}\r\n"));
+        }
+        second.session.scroll(3, 0, 0);
+        let live: serde_json::Value =
+            serde_json::from_str(&second.session.ai_read_screen(0).unwrap()).unwrap();
+        let older: serde_json::Value =
+            serde_json::from_str(&second.session.ai_read_screen(8).unwrap()).unwrap();
+        assert!(live["output"].as_str().unwrap().contains("second-19"));
+        assert!(!older["output"].as_str().unwrap().contains("second-19"));
+        assert_eq!(older["scrollbackOffset"], 8);
+        second.session.ai_send_input("yes\r").unwrap();
+        assert_eq!(second.session.frame().display_offset, 3);
+        assert!(first.take_written().is_empty());
+        assert_eq!(second.take_written(), b"yes\r");
+        second.session.close();
+        assert!(second.session.ai_send_input("no\r").is_err());
+        assert!(second.session.ai_read_screen(0).is_err());
+    }
+
+    #[test]
+    fn timed_out_ai_command_accepts_pager_input_until_its_end_marker() {
+        let harness = Harness::new();
+        let session = &harness.session;
+        let result: serde_json::Value = serde_json::from_str(
+            &session
+                .ai_execute_with_timeout("pager", "less file.txt", Duration::ZERO)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "timeout");
+        let wrapper = String::from_utf8(harness.take_written()).unwrap();
+        let (_, begin) = wrapper.split_once("cterm;begin;").unwrap();
+        let (token, _) = begin.split_once("\\007").unwrap();
+        harness.feed(&format!(
+            "\x1b]777;cterm;begin;{token}\x07file contents\r\n:"
+        ));
+
+        assert!(session.key(&KeyInput {
+            key: "q".into(),
+            text: "q".into(),
+            ..Default::default()
+        }));
+        assert_eq!(harness.take_written(), b"q");
+        session.ai_send_input("q").unwrap();
+        assert_eq!(harness.take_written(), b"q");
+        assert_eq!(
+            session
+                .ai_execute_with_timeout("next", "pwd", Duration::ZERO)
+                .unwrap_err(),
+            crate::i18n::tr("该终端会话已有命令执行中")
+        );
+        assert!(harness.take_written().is_empty());
+
+        harness.feed(&format!("\x1b]777;cterm;end;{token};0\x07\r\n$ "));
+        assert!(session
+            .ai_execute_with_timeout("next", "pwd", Duration::ZERO)
+            .is_ok());
     }
 
     #[test]

@@ -112,7 +112,7 @@ std::vector<uint8_t> ReadClipboardImage(HWND hwnd) {
 
   static const UINT png_format = RegisterClipboardFormatW(L"PNG");
   if (png_format != 0) {
-    auto memory = GetClipboardData(png_format);
+    auto memory = static_cast<HGLOBAL>(GetClipboardData(png_format));
     if (memory != nullptr) {
       auto png = CopyGlobalBytes(memory, GlobalSize(memory));
       if (!png.empty()) return png;
