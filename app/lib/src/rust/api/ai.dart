@@ -83,8 +83,10 @@ Future<String> aiToolSendInput({
   text: text,
 );
 
-bool aiToolCanAutoExecute({required String command}) =>
-    RustLib.instance.api.crateApiAiAiToolCanAutoExecute(command: command);
+bool aiToolCanAutoExecute({required String argumentsJson}) => RustLib
+    .instance
+    .api
+    .crateApiAiAiToolCanAutoExecute(argumentsJson: argumentsJson);
 
 void aiToolCancel({required int terminalId, required String callId}) => RustLib
     .instance

@@ -29,7 +29,7 @@ const _english = <String, String>{
   '读取历史会话失败：{error}': 'Could not load conversation history: {error}',
   '保存历史会话失败：{error}': 'Could not save conversation history: {error}',
   '待执行命令': 'Command to run',
-  '低风险命令自动执行，危险或未知命令仍需确认': 'Run low-risk commands automatically; dangerous or unknown commands require approval',
+  '自动执行模型判定为只读的命令，其他情况需确认': 'Automatically run commands the model classifies as read-only; confirm all others',
   '每条命令执行前询问': 'Ask before running each command',
   '执行失败': 'Execution failed',
   '执行超时，命令可能仍在运行。可在目标终端继续操作。':

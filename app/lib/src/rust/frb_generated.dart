@@ -120,7 +120,7 @@ abstract class RustLibApi extends BaseApi {
 
   bool crateApiAiAiStatus();
 
-  bool crateApiAiAiToolCanAutoExecute({required String command});
+  bool crateApiAiAiToolCanAutoExecute({required String argumentsJson});
 
   void crateApiAiAiToolCancel({
     required int terminalId,
@@ -668,12 +668,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "ai_status", argNames: []);
 
   @override
-  bool crateApiAiAiToolCanAutoExecute({required String command}) {
+  bool crateApiAiAiToolCanAutoExecute({required String argumentsJson}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(command, serializer);
+          sse_encode_String(argumentsJson, serializer);
           return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
         },
         codec: SseCodec(
@@ -681,7 +681,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: null,
         ),
         constMeta: kCrateApiAiAiToolCanAutoExecuteConstMeta,
-        argValues: [command],
+        argValues: [argumentsJson],
         apiImpl: this,
       ),
     );
@@ -690,7 +690,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiAiAiToolCanAutoExecuteConstMeta =>
       const TaskConstMeta(
         debugName: "ai_tool_can_auto_execute",
-        argNames: ["command"],
+        argNames: ["argumentsJson"],
       );
 
   @override

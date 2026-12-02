@@ -55,6 +55,7 @@ class _FakeApi extends Fake implements RustLibApi {
         })
       >[];
   final toolExecutions = <({int terminalId, String callId, String command})>[];
+  final autoExecuteArgumentsJson = <String>[];
   final screenReads = <({int terminalId, int offset})>[];
   final terminalInputs = <({int terminalId, String text})>[];
   final openedTerminalIds = <int>[];
@@ -88,8 +89,11 @@ class _FakeApi extends Fake implements RustLibApi {
   bool crateApiAiAiStatus() => hasApiKey;
 
   @override
-  bool crateApiAiAiToolCanAutoExecute({required String command}) =>
-      command == 'pwd';
+  bool crateApiAiAiToolCanAutoExecute({required String argumentsJson}) {
+    autoExecuteArgumentsJson.add(argumentsJson);
+    final arguments = jsonDecode(argumentsJson);
+    return arguments is Map && arguments['effect'] == 'read_only';
+  }
 
   @override
   Future<String> crateApiAiAiToolReadScreen({
@@ -253,6 +257,7 @@ TerminalSession _session(String id) => TerminalSession(
 void _emitToolCall(
   StreamController<ai.AiChatEvent> events, {
   String command = 'pwd',
+  String effect = 'read_only',
   int? terminalId,
   bool done = true,
   String name = 'execute_terminal_command',
@@ -260,7 +265,11 @@ void _emitToolCall(
   Map<String, dynamic>? toolArguments,
 }) {
   final arguments = <String, dynamic>{
-    ...toolArguments ?? {'command': command, 'description': '查看当前目录'},
+    ...toolArguments ?? {
+      'command': command,
+      'description': '查看当前目录',
+      'effect': effect,
+    },
   };
   if (terminalId != null) arguments['terminal_id'] = terminalId;
   events.add(
@@ -296,6 +305,7 @@ void main() {
     api.hasApiKey = true;
     api.chats.clear();
     api.agentChats.clear();
+    api.autoExecuteArgumentsJson.clear();
     api.toolExecutions.clear();
     api.screenReads.clear();
     api.terminalInputs.clear();
@@ -1564,7 +1574,7 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('auto 自动执行低风险命令并继续对话，危险命令仍确认', (tester) async {
+  testWidgets('auto 按模型分类执行只读命令，其他分类仍确认', (tester) async {
     final session = _session('first');
     final app = await mountWorkspace(
       tester,
@@ -1580,20 +1590,62 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    _emitToolCall(api.agentChats.single.events);
+    const compoundReadOnlyCommand =
+        'find . -type f -name "*.log" -print0 | xargs -0 grep -n "error"';
+    final readOnlyArguments = {
+      'command': compoundReadOnlyCommand,
+      'description': 'Search logs',
+      'effect': 'read_only',
+    };
+    _emitToolCall(
+      api.agentChats.single.events,
+      command: compoundReadOnlyCommand,
+      toolArguments: readOnlyArguments,
+    );
     await tester.pump(const Duration(milliseconds: 50));
-    expect(api.toolExecutions.single.command, 'pwd');
+    expect(api.toolExecutions.single.command, compoundReadOnlyCommand);
+    expect(api.autoExecuteArgumentsJson.single, jsonEncode(readOnlyArguments));
     expect(api.agentChats, hasLength(2));
     expect(find.text('确认执行'), findsNothing);
-    _emitToolCall(api.agentChats.last.events, command: 'rm -rf example');
-    await tester.pumpAndSettle();
-    expect(api.toolExecutions, hasLength(1));
-    expect(find.text('确认执行'), findsOneWidget);
-    await tester.ensureVisible(find.text('拒绝执行'));
-    await tester.pump();
-    await tester.tap(find.text('拒绝执行'));
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(api.toolExecutions, hasLength(1));
+    final confirmationCases = [
+      (command: 'rm -rf example', effect: 'modify'),
+      (command: 'cargo build', effect: 'build'),
+      (command: 'sudo reboot', effect: 'restart'),
+      (command: 'echo unclear', effect: 'unknown'),
+    ];
+    for (final (index, testCase) in confirmationCases.indexed) {
+      _emitToolCall(
+        api.agentChats.last.events,
+        command: testCase.command,
+        effect: testCase.effect,
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      final approval = find.byKey(const ValueKey('ai-tool-approval'));
+      await tester.scrollUntilVisible(
+        approval,
+        300,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pump();
+      expect(find.text('确认执行'), findsOneWidget, reason: testCase.effect);
+      expect(
+        (jsonDecode(api.autoExecuteArgumentsJson.last) as Map)['effect'],
+        testCase.effect,
+      );
+      await tester.ensureVisible(find.text('拒绝执行'));
+      await tester.pump();
+      await tester.tap(find.text('拒绝执行'));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(api.toolExecutions, hasLength(1));
+      if (index < confirmationCases.length - 1) {
+        expect(api.agentChats.length, greaterThan(index + 2));
+      }
+    }
     app.dispose();
   });
 
@@ -1625,7 +1677,7 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('auto 保留于原会话，切换标签和重开面板不改变模式', (tester) async {
+  testWidgets('新对话继承上一会话的模式，切换标签和重开面板保留各自选择', (tester) async {
     final first = _session('first');
     final second = _session('second');
     final app = await mountWorkspace(tester, sessions: [first, second]);
@@ -1656,10 +1708,21 @@ void main() {
     app.toggleAi();
     await tester.pumpAndSettle();
     expect(autoSelected(), isTrue);
+
+    final newChat = find.byTooltip('新对话');
+    await tester.tap(newChat);
+    await tester.pumpAndSettle();
+    expect(autoSelected(), isTrue);
+
+    await tester.tap(find.byKey(const ValueKey('ai-mode-ask')));
+    await tester.pump();
+    await tester.tap(newChat);
+    await tester.pumpAndSettle();
+    expect(autoSelected(), isFalse);
     app.dispose();
   });
 
-  testWidgets('auto 切回 ask 后低风险命令也等待确认', (tester) async {
+  testWidgets('ask 模式下模型判定为只读的命令仍需确认', (tester) async {
     final session = _session('first');
     final app = await mountWorkspace(
       tester,
@@ -1677,9 +1740,10 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    _emitToolCall(api.agentChats.single.events);
+    _emitToolCall(api.agentChats.single.events, effect: 'read_only');
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.toolExecutions, isEmpty);
+    expect(api.autoExecuteArgumentsJson, isEmpty);
     expect(find.text('确认执行'), findsOneWidget);
     app.dispose();
   });

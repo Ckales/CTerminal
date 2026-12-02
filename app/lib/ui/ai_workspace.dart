@@ -292,7 +292,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     });
   }
 
-  void _newChat() {
+  void _newChat(_Conversation previous) {
     _saveHistory();
     _changed(() {
       _historyChat = null;
@@ -302,7 +302,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           (current.pending || current.executing || current.toolCall != null)) {
         return;
       }
-      _conversations[session] = _Conversation();
+      _conversations[session] = _Conversation()
+        ..autoExecute = previous.autoExecute;
     });
   }
 
@@ -476,11 +477,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     }
     if (kind == 'done' && chat.toolCall != null) {
       final function = _toolFunction(chat.toolCall!);
-      final args = jsonDecode(function['arguments'] as String) as Map;
+      final argumentsJson = function['arguments'] as String;
       if (function['name'] == 'read_terminal_screen' ||
           (function['name'] == 'execute_terminal_command' &&
               chat.autoExecute &&
-              ai.aiToolCanAutoExecute(command: args['command'] as String))) {
+              ai.aiToolCanAutoExecute(argumentsJson: argumentsJson))) {
         unawaited(_resolveTool(chat, true));
       }
     }
@@ -966,7 +967,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           targetLabels: targetLabels,
           onNew: chat.pending || chat.executing || chat.toolCall != null
               ? null
-              : _newChat,
+              : () => _newChat(chat),
           onChanged: () => _changed(() {}),
           onSend: () => _send(chat),
           onRetry: () => _send(chat, retry: true),
@@ -1491,7 +1492,7 @@ class _AiPanelState extends State<_AiPanel> {
                   for (final auto in [false, true])
                     Tooltip(
                       message: auto
-                          ? tr('低风险命令自动执行，危险或未知命令仍需确认')
+                          ? tr('自动执行模型判定为只读的命令，其他情况需确认')
                           : tr('每条命令执行前询问'),
                       child: TextButton(
                         key: ValueKey(auto ? 'ai-mode-auto' : 'ai-mode-ask'),

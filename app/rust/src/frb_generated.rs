@@ -447,10 +447,11 @@ fn wire__crate__api__ai__ai_tool_can_auto_execute_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_command = <String>::sse_decode(&mut deserializer);
+            let api_arguments_json = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>(crate::api::ai::ai_tool_can_auto_execute(api_command))?;
+                let output_ok =
+                    Ok::<_, ()>(crate::api::ai::ai_tool_can_auto_execute(api_arguments_json))?;
                 std::result::Result::Ok(output_ok)
             })())
         },

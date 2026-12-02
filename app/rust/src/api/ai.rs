@@ -217,8 +217,8 @@ pub fn ai_tool_send_input(terminal_id: u32, text: String) -> Result<String, Stri
 }
 
 #[frb(sync)]
-pub fn ai_tool_can_auto_execute(command: String) -> bool {
-    cterm_core::ai::command_can_auto_execute(&command)
+pub fn ai_tool_can_auto_execute(arguments_json: String) -> bool {
+    cterm_core::ai::tool_arguments_allow_auto_execute(&arguments_json)
 }
 
 #[frb(sync)]
