@@ -72,8 +72,9 @@ const _english = <String, String>{
   '确认在「{terminal}」执行？': 'Run in “{terminal}”?',
   '确认向「{terminal}」发送输入？': 'Send input to “{terminal}”?',
   '待发送输入（转义显示）': 'Input to send (escaped)',
-  '输入会发给目标终端当前运行的程序。':
-      'The input goes to the program currently running in the target terminal.',
+  '原始输入会发给目标终端当前运行的程序，每次发送都需要确认。':
+      'Raw input goes to the program currently running in the target terminal and always requires confirmation.',
+  '上次执行这条命令失败。{reason}': 'The previous attempt to run this command failed. {reason}',
   '确认发送': 'Send input',
   '读取终端屏幕': 'Read terminal screen',
   '终端屏幕': 'Terminal screen',

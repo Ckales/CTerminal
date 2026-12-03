@@ -2429,6 +2429,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(api.terminalInputs, isEmpty);
+    expect(find.text('原始输入会发给目标终端当前运行的程序，每次发送都需要确认。'), findsOneWidget);
+    expect(find.textContaining('上次执行这条命令失败'), findsNothing);
     expect(find.textContaining('${admin.title} · #${admin.id}'), findsWidgets);
     await tester.ensureVisible(find.text('确认发送'));
     await tester.tap(find.text('确认发送'));
@@ -2437,6 +2439,65 @@ void main() {
     expect(app.activeSession, same(shell));
     final toolResult = (jsonDecode(api.agentChats.last.messages) as List).last;
     expect(jsonDecode(toolResult['content'] as String)['status'], 'sent');
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('只读命令改用原始输入时，确认卡显示同一目标的执行失败原因', (tester) async {
+    final shell = _session('shell');
+    final admin = _session('admin');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [shell, admin],
+      startSessions: true,
+    );
+    final tab = app.tabs.first as TerminalTab;
+    final other = app.tabs.last as TerminalTab;
+    expect(app.moveTabToPane(other, tab, shell, SplitSide.bottom), isTrue);
+    app.focusPane(tab, shell);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ai-mode-auto')));
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), '查看主机名');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+
+    const command = 'hostname -s';
+    const error = '本地 POSIX zsh shell 当前不在可确认的 shell 提示符';
+    api.nextToolExecution = Completer<String>.sync();
+    _emitToolCall(
+      api.agentChats.last.events,
+      terminalId: admin.id,
+      command: command,
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(api.toolExecutions.single.command, command);
+    api.nextToolExecution!.completeError(error);
+    await tester.pump();
+
+    _emitToolCall(
+      api.agentChats.last.events,
+      name: 'read_terminal_screen',
+      callId: 'call_2',
+      terminalId: admin.id,
+      toolArguments: {'scrollback_offset': 0},
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    _emitToolCall(
+      api.agentChats.last.events,
+      name: 'send_terminal_input',
+      callId: 'call_3',
+      terminalId: admin.id,
+      toolArguments: {'text': '$command\r', 'description': '查看主机名'},
+    );
+    await tester.pumpAndSettle();
+
+    final card = find.byKey(const ValueKey('ai-tool-approval'));
+    expect(
+      find.descendant(of: card, matching: find.text('上次执行这条命令失败。$error')),
+      findsOneWidget,
+    );
+    expect(api.terminalInputs, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
   });

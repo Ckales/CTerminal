@@ -2408,14 +2408,44 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
+  String? _previousCommandError(_Conversation chat, int terminalId, String input) {
+    final command = input.replaceFirst(RegExp(r'(?:\r\n|\r|\n)$'), '');
+    // The pending proposal is the last message. Look for the latest operation
+    // on this terminal in the current turn, skipping reads of its screen.
+    for (var index = chat.messages.length - 2; index > 0; index--) {
+      final message = chat.messages[index];
+      if (message['role'] == 'user') break;
+      if (message['role'] != 'tool') continue;
+      final result = jsonDecode(message['content'] as String) as Map;
+      if (result['terminalId'] != terminalId ||
+          result['tool'] == 'read_terminal_screen') {
+        continue;
+      }
+      if (result['tool'] != 'execute_terminal_command' ||
+          result['status'] != 'error') {
+        break;
+      }
+      final proposal = _toolFunction(chat.messages[index - 1]);
+      final arguments = jsonDecode(proposal['arguments'] as String) as Map;
+      if (arguments['command'] == command) return result['output'] as String;
+      break;
+    }
+    return null;
+  }
+
   Widget _approvalCard(_Conversation chat) {
     final colors = AppTheme.of(context);
     final function = _toolFunction(chat.toolCall!);
     final args = jsonDecode(function['arguments'] as String) as Map;
     final sendsInput = function['name'] == 'send_terminal_input';
-    final command = sendsInput ? jsonEncode(args['text']) : args['command'] as String;
+    final command = sendsInput
+        ? jsonEncode(args['text'])
+        : args['command'] as String;
     final description = args['description'] as String? ?? '';
     final target = chat.toolTarget;
+    final previousError = sendsInput && target != null
+        ? _previousCommandError(chat, target.id, args['text'] as String)
+        : null;
     final title = target != null && chat.requestTargets != null
         ? '${target.label} · #${target.id}'
         : chat.terminalTitle;
@@ -2450,6 +2480,17 @@ class _AiPanelState extends State<_AiPanel> {
             ),
             const SizedBox(height: 8),
           ],
+          if (previousError != null) ...[
+            Text(
+              tr('上次执行这条命令失败。{reason}', {'reason': previousError}),
+              style: TextStyle(
+                color: colors.textDim,
+                fontSize: 11,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           Text(
             tr(sendsInput ? '待发送输入（转义显示）' : '待执行命令'),
             style: TextStyle(color: colors.textDim, fontSize: 11),
@@ -2480,7 +2521,7 @@ class _AiPanelState extends State<_AiPanel> {
           Text(
             tr(
               sendsInput
-                  ? '输入会发给目标终端当前运行的程序。'
+                  ? '原始输入会发给目标终端当前运行的程序，每次发送都需要确认。'
                   : '请确认目标终端处于 shell 提示符。执行输出将发送给 AI 继续分析。',
             ),
             style: TextStyle(color: colors.textDim, fontSize: 11, height: 1.5),

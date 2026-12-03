@@ -184,6 +184,53 @@ pub fn process_cwd(_pid: u32) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn process_executable(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let written = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if written <= 0 {
+        return None;
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    Some(std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_executable(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(unix)]
+enum AiForeground {
+    LocalShell,
+    Ssh { interactive: bool },
+}
+
+#[cfg(unix)]
+impl LocalTransport {
+    fn foreground_ai_shell(&self) -> Option<AiForeground> {
+        let master = self.master.lock().unwrap();
+        let master = master.as_ref()?;
+        let foreground = master.process_group_leader()?;
+        let executable = process_executable(foreground);
+        if executable.as_deref().and_then(std::path::Path::file_name)
+            == Some(std::ffi::OsStr::new("ssh"))
+        {
+            // OpenSSH switches to raw mode for its interactive PTY. Password
+            // prompts and the client's escape command prompt use cooked input.
+            let interactive = master.get_termios().is_some_and(|settings| {
+                settings.local_flags.bits() & (libc::ISIG | libc::ICANON | libc::ECHO) == 0
+            });
+            return Some(AiForeground::Ssh { interactive });
+        }
+        self.pid
+            .is_some_and(|pid| u32::try_from(foreground) == Ok(pid))
+            .then_some(AiForeground::LocalShell)
+    }
+}
+
 impl Transport for LocalTransport {
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         self.writer.write_all(data)?;
@@ -205,6 +252,10 @@ impl Transport for LocalTransport {
     }
 
     fn ai_shell_capability(&self) -> Option<String> {
+        #[cfg(unix)]
+        if matches!(self.foreground_ai_shell(), Some(AiForeground::Ssh { .. })) {
+            return Some("SSH 远端 shell".into());
+        }
         let shell = std::path::Path::new(&self.command)
             .file_name()?
             .to_str()?
@@ -215,14 +266,10 @@ impl Transport for LocalTransport {
     fn ai_shell_ready(&self) -> bool {
         #[cfg(unix)]
         {
-            let Some(pid) = self.pid else { return false };
-            return self
-                .master
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|master| master.process_group_leader())
-                == Some(pid as libc::pid_t);
+            matches!(
+                self.foreground_ai_shell(),
+                Some(AiForeground::LocalShell | AiForeground::Ssh { interactive: true })
+            )
         }
         #[cfg(not(unix))]
         {

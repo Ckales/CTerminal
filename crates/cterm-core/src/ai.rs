@@ -1249,7 +1249,15 @@ fn build_request_with_targets(
         system_prompt.push_str("读取 Git 输出时使用非分页选项，例如 git --no-pager show。 ");
         if cline_sdk {
             system_prompt.push_str("命令超时后先读目标终端屏幕，确认是否有交互程序等待输入。 ");
-            system_prompt.push_str("需要查看终端已有内容、交互程序状态或确认主机时，先用 read_terminal_screen，scrollback_offset 为 0 时读取最新屏幕，向上回看时按返回的 screenRows 增加偏移。对交互程序或不支持 shell 命令的终端使用 send_terminal_input，输入按原样发送，回车用 \\r，且必须由用户确认。sent 只说明输入已发送，后续用读屏确认结果。不为读屏或确认主机而修改终端焦点。");
+            system_prompt.push_str(concat!(
+                "需要查看终端已有内容、交互程序状态或确认主机时，先用 read_terminal_screen，",
+                "scrollback_offset 为 0 时读取最新屏幕，向上回看时按返回的 screenRows 增加偏移。",
+                "内置 SSH 和手动 ssh 的窗格使用同样的工具规则。确认目标处于 POSIX shell 提示符后，",
+                "用 execute_terminal_command 执行命令。命令工具因 shell 状态失败时，先读屏确认当前状态。",
+                "对交互程序或不支持 shell 命令的终端使用 send_terminal_input，输入按原样发送，",
+                "回车用 \\r，且必须由用户确认。sent 只说明输入已发送，后续用读屏确认结果。",
+                "不为读屏或确认主机而修改终端焦点。",
+            ));
         }
         system_prompt.push_str(
             concat!(
@@ -1329,7 +1337,7 @@ fn build_request_with_targets(
                     "type": "function",
                     "function": {
                         "name": "send_terminal_input",
-                        "description": "Propose exact UTF-8 input to an existing terminal or its interactive program. The user confirms before input is sent.",
+                        "description": "Propose exact UTF-8 input for an interactive program or a terminal without shell command support. Use execute_terminal_command for commands at a POSIX shell prompt, including inside a manual SSH session. The user confirms before input is sent.",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -1908,6 +1916,10 @@ mod tests {
 
         assert_eq!(value["tools"][1]["function"]["name"], "read_terminal_screen");
         assert_eq!(value["tools"][2]["function"]["name"], "send_terminal_input");
+        assert!(value["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("内置 SSH 和手动 ssh 的窗格使用同样的工具规则"));
         let allowed = r#"{"role":"assistant","tool_calls":[{"function":{"name":"execute_terminal_command","arguments":"{\"command\":\"pwd\",\"description\":\"show path\",\"effect\":\"read_only\",\"terminal_id\":9}"}}]}"#;
         assert!(validate_tool_message_target(allowed, &targets).is_ok());
         let unselected = r#"{"role":"assistant","tool_calls":[{"function":{"name":"read_terminal_screen","arguments":"{\"scrollback_offset\":0,\"terminal_id\":10}"}}]}"#;

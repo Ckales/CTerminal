@@ -145,6 +145,23 @@ impl server::Handler for TestServer {
                 session.close(channel)?;
             }
             "close-without-status" => session.close(channel)?,
+            "enter-alt-screen" => {
+                session.data(channel, b"\x1b[?1049hinteractive program".to_vec())?;
+            }
+            "leave-alt-screen" => {
+                session.data(channel, b"\x1b[?1049lshell resumed\r\n$ ".to_vec())?;
+            }
+            command if command.contains("printf cterm-read-only") => {
+                let (token, _) = command
+                    .strip_prefix("printf '\\033]777;cterm;begin;")
+                    .and_then(|wrapper| wrapper.split_once("\\007'"))
+                    .expect("command wrapper has a capture token");
+                session.data(
+                    channel,
+                    format!("\x1b]777;cterm;begin;{token}\x07cterm-read-only\x1b]777;cterm;end;{token};0\x07$ ")
+                        .into_bytes(),
+                )?;
+            }
             _ => {
                 let echoed = text.replace('\r', "\r\n");
                 session.data(channel, echoed.into_bytes())?;
@@ -216,6 +233,10 @@ impl Client {
             kind: ProfileKind::Ssh(options),
             ..Default::default()
         };
+        Client::open_profile(&profile, &config)
+    }
+
+    fn open_profile(profile: &Profile, config: &Config) -> Client {
         let (tx, events) = mpsc::channel();
         let sink = Arc::new(move |event: SessionEvent| {
             let _ = tx.send(event);
@@ -226,7 +247,7 @@ impl Client {
             cell_width: 8,
             cell_height: 16,
         };
-        let session = connect::open(&profile, &config, size, sink);
+        let session = connect::open(profile, config, size, sink);
         Client { session, events }
     }
 
@@ -260,6 +281,76 @@ impl Client {
         }
         panic!("会话没有结束，当前屏幕：\n{}", self.screen());
     }
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ai_reads_use_the_existing_shell_in_native_and_manual_ssh_sessions() {
+    use cterm_core::local::LocalOptions;
+    use cterm_core::paths::{quote_for_shell, PathStyle};
+
+    let (port, _) = start_server();
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = dir.path().join("known_hosts");
+    let native = Client::open(port, &known_hosts);
+    native.wait_for("无法确认主机");
+    native.type_line("yes");
+    native.wait_for("的密码：");
+    native.type_line("s3cret");
+    native.wait_for("保存到系统钥匙串");
+    native.type_line("n");
+    native.wait_for("welcome to test");
+
+    let manual = Client::open_profile(
+        &Profile {
+            kind: ProfileKind::Local(LocalOptions {
+                command: "/bin/sh".into(),
+                args: vec!["-i".into()],
+                env: vec![("PS1".into(), "cterm-test$ ".into())],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &Config::default(),
+    );
+    manual.wait_for("cterm-test$");
+    manual.type_line(&format!(
+        "LC_ALL=C /usr/bin/ssh -F /dev/null -o GlobalKnownHostsFile=/dev/null \
+         -o UserKnownHostsFile={} -o PreferredAuthentications=password \
+         -p {port} tester@127.0.0.1",
+        quote_for_shell(&known_hosts.to_string_lossy(), PathStyle::Native)
+    ));
+    manual.wait_for("password:");
+    assert!(manual
+        .session
+        .ai_execute("auth", "printf cterm-read-only")
+        .is_err());
+    manual.type_line("s3cret");
+    manual.wait_for("welcome to test");
+
+    for client in [&native, &manual] {
+        let result = client
+            .session
+            .ai_execute("read", "printf cterm-read-only")
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["output"], "cterm-read-only");
+        assert_eq!(result["exitCode"], 0);
+
+        client.type_line("enter-alt-screen");
+        client.wait_for("interactive program");
+        assert!(client
+            .session
+            .ai_execute("interactive", "printf cterm-read-only")
+            .unwrap_err()
+            .contains("备用屏幕"));
+        client.type_line("leave-alt-screen");
+        client.wait_for("shell resumed");
+        client.type_line("bye");
+    }
+    native.session.close();
+    manual.session.close();
 }
 
 #[test]
