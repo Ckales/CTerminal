@@ -136,6 +136,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
 
   double _bellFlash = 0;
   AppState? _app;
+  bool _suggestionsDismissed = false;
   /// 历史建议里用 ↑↓ 选中的那条；不在当前候选里就等于没选
   String? _pickedSuggestion;
 
@@ -172,6 +173,8 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   void didUpdateWidget(TerminalView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session != session) {
+      _suggestionsDismissed = false;
+      _pickedSuggestion = null;
       _app?.paneLocators.remove(oldWidget.session);
       _app?.paneLocators[session] = _globalRect;
       oldWidget.session.removeListener(_onFrame);
@@ -185,7 +188,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   void _syncFocus() {
     if (widget.active && !_searchOpen) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_app?.aiVisible == true && (_app?.aiInputFocus?.hasFocus ?? false)) return;
+        if (_app?.aiVisible == true && (_app?.aiPanelFocus?.hasFocus ?? false)) return;
         if (mounted && widget.active && !_focus.hasFocus && !_searchOpen) _focus.requestFocus();
       });
     }
@@ -355,6 +358,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
 
   void _sendText(String text) {
     final app = AppScope.read(context);
+    _suggestionsDismissed = false;
     _pickedSuggestion = null;
     _restartBlink();
     for (final target in app.inputTargets()) {
@@ -468,13 +472,21 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
     for (final target in app.inputTargets()) {
       handled = termKey(id: target.id, key: key, text: text, mods: mods, altIsMeta: altIsMeta) || handled;
     }
-    if (handled) _restartBlink();
+    if (handled) {
+      if (_suggestionsDismissed && (text.isNotEmpty || key == 'Backspace' || key == 'Delete')) {
+        setState(() => _suggestionsDismissed = false);
+      }
+      _restartBlink();
+    }
     return handled ? KeyEventResult.handled : KeyEventResult.ignored;
   }
 
   void _restart() {
     session.restart();
-    setState(() {});
+    setState(() {
+      _suggestionsDismissed = false;
+      _pickedSuggestion = null;
+    });
   }
 
   // ---------- 尺寸 ----------
@@ -533,6 +545,12 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
     _pressedButton = button;
 
     final frame = session.frame;
+    if (event.buttons == kPrimaryMouseButton && _suggestions(frame).isNotEmpty) {
+      setState(() {
+        _suggestionsDismissed = true;
+        _pickedSuggestion = null;
+      });
+    }
     if (frame != null && frame.mouseReporting && mods & _mods.shift == 0) {
       _reporting = termMouse(id: session.id, action: 0, button: button, col: cell.col, row: cell.row, mods: mods);
       if (_reporting) return;
@@ -857,7 +875,7 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
   // ---------- 历史命令建议 ----------
 
   List<String> _suggestions(TermFrame? frame) {
-    if (frame == null || !_focus.hasFocus || _composing.isNotEmpty || _searchOpen) return const [];
+    if (_suggestionsDismissed || frame == null || !_focus.hasFocus || _composing.isNotEmpty || _searchOpen) return const [];
     if (frame.displayOffset != 0 || !frame.cursorVisible || session.exited) return const [];
     return frame.suggestions;
   }

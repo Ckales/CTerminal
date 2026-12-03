@@ -259,7 +259,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     guard NSApp.isActive, isKeyWindow, inputSourceBeforeAIComposer == nil,
           let language = aiInputSourceLanguage,
           let previous = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-          let source = TISCopyInputSourceForLanguage(language as CFString)?.takeRetainedValue() else { return }
+          let source = selectableKeyboardInputSource(for: language) else { return }
     let status = TISSelectInputSource(source)
     if status == noErr {
       inputSourceBeforeAIComposer = previous
@@ -297,6 +297,26 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     guard didSelectEnglishInput, let source = inputSourceBeforeActivation else { return }
     let status = TISSelectInputSource(source)
     if status != noErr { NSLog("恢复原输入法失败：%d", status) }
+  }
+}
+
+private func selectableKeyboardInputSource(for language: String) -> TISInputSource? {
+  if let preferred = TISCopyInputSourceForLanguage(language as CFString)?.takeRetainedValue(),
+     let flag = TISGetInputSourceProperty(preferred, kTISPropertyInputSourceIsSelectCapable),
+     CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(flag).takeUnretainedValue()) {
+    return preferred
+  }
+
+  // 语言查询可能返回父输入法，系统切换时需要选择其已启用的具体模式。
+  let filter = [
+    kTISPropertyInputSourceCategory!: kTISCategoryKeyboardInputSource!,
+    kTISPropertyInputSourceIsSelectCapable!: kCFBooleanTrue!,
+  ] as CFDictionary
+  let sources = TISCreateInputSourceList(filter, false).takeRetainedValue() as? [TISInputSource] ?? []
+  return sources.first { source in
+    guard let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages) else { return false }
+    let languages = Unmanaged<CFArray>.fromOpaque(property).takeUnretainedValue() as? [String] ?? []
+    return languages.contains { $0 == language || $0.hasPrefix("\(language)-") }
   }
 }
 

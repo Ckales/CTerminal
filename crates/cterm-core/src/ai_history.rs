@@ -266,7 +266,7 @@ fn validate(json: &str) -> Result<(), String> {
         {
             return Err(error("的 updatedAt 必须是 Dart DateTime 支持范围内的整数"));
         }
-        for field in ["draft", "context", "presetId", "partial"] {
+        for field in ["draft", "context", "presetId", "partial", "handoff"] {
             if object
                 .get(field)
                 .is_some_and(|value| !value.is_string() && !value.is_null())

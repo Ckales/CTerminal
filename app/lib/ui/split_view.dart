@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
@@ -8,6 +9,8 @@ import '../theme.dart';
 import 'sftp_panel.dart';
 import 'tab_split_drag.dart';
 import '../i18n.dart';
+
+const _paneBorderWidth = 1.0;
 
 /// 渲染一个终端标签页的分屏树
 class SplitView extends StatelessWidget {
@@ -29,14 +32,15 @@ class SplitView extends StatelessWidget {
     final colors = AppTheme.of(context);
     final multiple = tab.sessions.length > 1;
     final focused = tab.focused == session;
+    final borderColor = focused
+        ? Color.alphaBlend(colors.accent.withValues(alpha: 0.6), colors.chrome)
+        : colors.chrome;
     final app = AppScope.of(context);
     final ssh = session.profileType == 'ssh' && session.started && !session.exited;
     final child = Container(
       key: ObjectKey(session),
       decoration: BoxDecoration(
-        border: multiple
-            ? Border.all(color: focused ? colors.accent.withValues(alpha: 0.6) : Colors.transparent, width: 1)
-            : null,
+        border: multiple ? Border.all(color: borderColor, width: _paneBorderWidth) : null,
       ),
       child: LayoutBuilder(builder: (context, constraints) => Stack(children: [
         Positioned.fill(child: TerminalView(session: session, tab: tab, active: visible && focused)),
@@ -117,9 +121,13 @@ class _SplitBranchState extends State<_SplitBranch> {
   Widget build(BuildContext context) {
     final node = widget.node;
     final colors = AppTheme.of(context);
+    final reverse = !node.vertical && Directionality.of(context) == TextDirection.rtl;
+    final overlap = _paneBorderWidth + 1 / View.of(context).devicePixelRatio;
     return LayoutBuilder(builder: (context, constraints) {
       final total = (node.vertical ? constraints.maxHeight : constraints.maxWidth) - _divider * (node.children.length - 1);
       final children = <Widget>[];
+      final strips = <Rect>[];
+      var offset = 0.0;
       for (var i = 0; i < node.children.length; i++) {
         final extent = total * node.ratios[i];
         children.add(SizedBox(
@@ -127,7 +135,14 @@ class _SplitBranchState extends State<_SplitBranch> {
           height: node.vertical ? extent : null,
           child: KeyedSubtree(key: ObjectKey(node.children[i]), child: widget.builder(node.children[i])),
         ));
+        offset += extent;
         if (i < node.children.length - 1) {
+          final start = (reverse ? constraints.maxWidth - offset - _divider : offset) - overlap;
+          final thickness = _divider + 2 * overlap;
+          strips.add(node.vertical
+              ? Rect.fromLTWH(0, start, constraints.maxWidth, thickness)
+              : Rect.fromLTWH(start, 0, thickness, constraints.maxHeight));
+          offset += _divider;
           children.add(MouseRegion(
             cursor: node.vertical ? SystemMouseCursors.resizeRow : SystemMouseCursors.resizeColumn,
             child: GestureDetector(
@@ -142,18 +157,43 @@ class _SplitBranchState extends State<_SplitBranch> {
                   node.ratios[i + 1] = b;
                 });
               },
-              child: Container(
+              child: SizedBox(
                 width: node.vertical ? null : _divider,
                 height: node.vertical ? _divider : null,
-                color: colors.chrome,
               ),
             ),
           ));
         }
       }
-      return node.vertical
-          ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)
-          : Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: children);
+      return CustomPaint(
+        painter: _DividerBackdrop(colors.chrome, strips),
+        child: node.vertical
+            ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)
+            : Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+      );
     });
   }
+}
+
+class _DividerBackdrop extends CustomPainter {
+  const _DividerBackdrop(this.color, this.strips);
+
+  final Color color;
+  final List<Rect> strips;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // 分割条和两侧边框共用底色，覆盖亚像素边缘的透明接缝。
+    final paint = Paint()
+      ..color = color
+      ..isAntiAlias = false;
+    final bounds = Offset.zero & size;
+    for (final strip in strips) {
+      canvas.drawRect(strip.intersect(bounds), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DividerBackdrop oldDelegate) =>
+      color != oldDelegate.color || !listEquals(strips, oldDelegate.strips);
 }

@@ -206,6 +206,7 @@ fn english(source: &str) -> Option<&'static str> {
         "无法启动 Cline SDK" => "Could not start the Cline SDK",
         "Cline SDK 请求失败，请查看日志" => "The Cline SDK request failed. See the log for details.",
         "AI 请求已结束或不存在" => "The AI request has ended or does not exist",
+        "AI 没有返回文字摘要" => "The AI returned no text summary",
         "AI 请求读取失败" => "Failed to read the AI stream",
         "AI 流式响应已截断" => "The AI stream ended before it was complete",
         "AI 流式响应格式无法识别" => "The AI stream format is not recognized",

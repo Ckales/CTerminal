@@ -20,6 +20,7 @@ import '../theme.dart';
 import '../window_control.dart';
 
 typedef _AiTarget = ({int id, String label, int tab, Rect bounds});
+typedef _MemoryScope = Map<String, dynamic>;
 
 Map _toolFunction(Map<String, dynamic> message) =>
     ((message['tool_calls'] as List).single as Map)['function'] as Map;
@@ -31,6 +32,10 @@ class _Conversation {
   String draft = '';
   final draftImages = <String>[];
   String context = '';
+  String handoff = '';
+  _MemoryScope? memoryScope;
+  final turnScopes = <String, _MemoryScope>{};
+  int memoryTurnStart = 0;
   String? error;
   bool pending = false;
   final responseTimer = Stopwatch();
@@ -90,9 +95,13 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   Timer? _saveTimer;
   AppState? _app;
   final _history = <String, Map<String, dynamic>>{};
+  final _titleRequests = <String, int>{};
+  final _historyTitleRevision = ValueNotifier(0);
   _Conversation? _historyChat;
   String? _storageError;
   bool _historyLoaded = false;
+  final _auxiliaryRequests = <int>{};
+  String? _memoryError;
   String? _lastSavedHistory;
 
   Iterable<_Conversation> get _chats => {
@@ -130,10 +139,13 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         chat.draft.isEmpty &&
         chat.draftImages.isEmpty &&
         chat.partial.isEmpty &&
-        chat.context.isEmpty) {
+        chat.context.isEmpty &&
+        chat.handoff.isEmpty) {
       _history.remove(chat.id);
       return;
     }
+    final previous = _history[chat.id];
+    final title = previous?['title'];
     final record = <String, dynamic>{
       'id': chat.id,
       'messages': chat.messages,
@@ -141,10 +153,12 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       'draft': chat.draft,
       'draftImages': chat.draftImages,
       'context': chat.context,
+      if (chat.handoff.isNotEmpty) 'handoff': chat.handoff,
+      if (chat.memoryScope != null) 'memoryScope': chat.memoryScope,
       'presetId': chat.presetId,
       'partial': chat.partial,
+      if (title is String) 'title': title,
     };
-    final previous = _history[chat.id];
     if (previous != null) {
       final comparable = Map<String, dynamic>.of(previous)..remove('updatedAt');
       if (jsonEncode(comparable) == jsonEncode(record)) return;
@@ -307,13 +321,150 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     });
   }
 
+  Future<void> _handoff(_Conversation source) async {
+    final sourceSession = _sessionFor(source);
+    final fromHistory = identical(_historyChat, source);
+    final requestId = ai.aiChatPrepare();
+    _auxiliaryRequests.add(requestId);
+    final transcript = jsonEncode([
+      if (source.handoff.isNotEmpty)
+        {'role': 'assistant', 'content': source.handoff},
+      ...source.messages,
+      if (source.partial.isNotEmpty)
+        {'role': 'assistant', 'content': 'Interrupted reply (incomplete):\n${source.partial}'},
+    ]);
+    final task = ai.aiConversationDigest(
+      requestId: requestId,
+      purpose: 'handoff',
+      messagesJson: transcript,
+    );
+    task.ignore(); // The dialog attaches its error handler on the next frame.
+    final summary = await showDialog<String>(
+      context: context,
+      builder: (context) => FutureBuilder<String>(
+        future: task,
+        builder: (context, snapshot) => AlertDialog(
+          title: Text(tr('交接到新对话')),
+          content: SizedBox(
+            width: 520,
+            child: snapshot.connectionState != ConnectionState.done
+                ? Text(tr('正在生成交接摘要…'))
+                : SingleChildScrollView(
+                    child: SelectableText(
+                      snapshot.hasError
+                          ? tr('生成交接摘要失败：{error}', {'error': '${snapshot.error}'})
+                          : snapshot.data!,
+                    ),
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(tr('取消')),
+            ),
+            FilledButton(
+              onPressed: snapshot.hasData
+                  ? () => Navigator.of(context).pop(snapshot.data)
+                  : null,
+              child: Text(tr('创建新对话')),
+            ),
+          ],
+        ),
+      ),
+    );
+    _auxiliaryRequests.remove(requestId);
+    if (summary == null) {
+      ai.aiChatCancel(requestId: requestId);
+      return;
+    }
+    if (!mounted || !_chats.contains(source)) return;
+    _saveHistory();
+    _changed(() {
+      final next = _Conversation()
+        ..presetId = source.presetId
+        ..autoExecute = source.autoExecute
+        ..selectedTargetIds = source.selectedTargetIds?.toSet()
+        ..memoryScope = source.memoryScope
+        ..handoff = summary;
+      if (fromHistory) {
+        _historyChat = next;
+      } else {
+        _conversations[sourceSession] = next;
+      }
+    });
+  }
+
   String _historyTitle(Map<String, dynamic> record) {
+    final title = record['title'];
+    if (title is String && title.trim().isNotEmpty) return title;
     for (final message in record['messages'] as List) {
       if (message['role'] == 'user' && message['content'] is String) {
-        return (message['content'] as String).split('\n').first;
+        final line = (message['content'] as String).trim().split('\n').first;
+        if (line.isNotEmpty) return line;
       }
     }
-    return (record['draft'] as String?)?.split('\n').first ?? tr('新对话');
+    final draft = (record['draft'] as String?)?.trim();
+    return draft == null || draft.isEmpty
+        ? tr('新对话')
+        : draft.split('\n').first;
+  }
+
+  Future<void> _generateHistoryTitle(Map<String, dynamic> record) async {
+    final id = record['id'] as String;
+    final title = record['title'];
+    if (!_historyLoaded ||
+        (title is String && title.trim().isNotEmpty) ||
+        _titleRequests.containsKey(id)) {
+      return;
+    }
+    final partial = record['partial'] as String?;
+    final messages = [
+      ...record['messages'] as List,
+      if (partial != null && partial.trim().isNotEmpty)
+        {'role': 'assistant', 'content': partial},
+    ];
+    if (messages.isEmpty) return;
+    final requestId = ai.aiChatPrepare();
+    _titleRequests[id] = requestId;
+    try {
+      final generated = await ai.aiConversationDigest(
+        requestId: requestId,
+        purpose: 'title',
+        messagesJson: jsonEncode(messages),
+      );
+      if (!mounted || _titleRequests[id] != requestId || generated.isEmpty) {
+        return;
+      }
+      final saved = _history[id];
+      if (saved == null) return;
+      saved['title'] = generated;
+      _saveHistory();
+      _historyTitleRevision.value++;
+    } catch (_) {
+      // Title generation is optional. Keep the current label and allow a later retry.
+    } finally {
+      if (_titleRequests[id] == requestId) _titleRequests.remove(id);
+    }
+  }
+
+  void _forgetHistoryTitle(String id) {
+    final requestId = _titleRequests.remove(id);
+    if (requestId != null) ai.aiChatCancel(requestId: requestId);
+    _history[id]?.remove('title');
+  }
+
+  void _clearChat(_Conversation chat) {
+    _changed(() {
+      _forgetHistoryTitle(chat.id);
+      chat.messages.clear();
+      chat.queuedMessages.clear();
+      chat.error = null;
+      chat.context = '';
+      chat.handoff = '';
+      chat.partial = '';
+      chat.status = '';
+      chat.requestMessages = null;
+    });
   }
 
   Future<void> _showHistory() async {
@@ -344,10 +495,13 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                           Icons.chat_bubble_outline,
                           size: 18,
                         ),
-                        title: Text(
-                          _historyTitle(record),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                        title: ValueListenableBuilder(
+                          valueListenable: _historyTitleRevision,
+                          builder: (context, _, _) => Text(
+                            _historyTitle(_history[record['id']] ?? record),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                         subtitle: Text(date.toString().split('.').first),
                         onTap: () =>
@@ -366,6 +520,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                               ? null
                               : () {
                                   _changed(() {
+                                    _forgetHistoryTitle(record['id'] as String);
                                     _conversations.removeWhere(
                                       (_, chat) => chat.id == record['id'],
                                     );
@@ -400,6 +555,10 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     for (final chat in _conversations.values) {
       if (chat.id == id) {
         _changed(() => _historyChat = chat);
+        final record = _history[id];
+        if (record != null && !chat.pending && chat.toolCall == null) {
+          unawaited(_generateHistoryTitle(record));
+        }
         return;
       }
     }
@@ -415,6 +574,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         )
         ..draft = record['draft'] as String? ?? ''
         ..context = record['context'] as String? ?? ''
+        ..handoff = record['handoff'] as String? ?? ''
+        ..memoryScope = (record['memoryScope'] as Map?)?.cast<String, dynamic>()
         ..presetId = record['presetId'] as String?;
       chat.draftImages.addAll(
         (record['draftImages'] as List?)?.whereType<String>() ?? const [],
@@ -430,6 +591,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         chat.messages.add({'role': 'assistant', 'content': partial});
       }
       _changed(() => _historyChat = chat);
+      unawaited(_generateHistoryTitle(record));
     } catch (error) {
       _changed(
         () => _storageError = tr('读取历史会话失败：{error}', {'error': '$error'}),
@@ -447,6 +609,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   void _finish(_Conversation chat, int id, String kind, String text) {
     if (!mounted || chat.requestId != id) return;
     final subscription = chat.subscription;
+    final completedReply = kind == 'done' &&
+        chat.toolCall == null &&
+        chat.partial.trim().isNotEmpty;
     _changed(() {
       chat.pending = false;
       chat.requestId = null;
@@ -471,6 +636,12 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       }
     });
     if (subscription != null) unawaited(subscription.cancel());
+    if (completedReply) unawaited(_learnFromTurn(chat));
+    if (completedReply && _history[chat.id]?['title'] == null) {
+      _remember(chat);
+      final record = _history[chat.id];
+      if (record != null) unawaited(_generateHistoryTitle(record));
+    }
     if (kind == 'done' && chat.error == null && chat.queuedMessages.isNotEmpty) {
       _send(chat, queuedOnly: true);
       return;
@@ -485,6 +656,140 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         unawaited(_resolveTool(chat, true));
       }
     }
+  }
+
+  TerminalSession? _terminalForId(int id) => _app!.tabs
+      .whereType<TerminalTab>()
+      .expand((tab) => tab.sessions)
+      .where((session) => session.id == id)
+      .firstOrNull;
+
+  _MemoryScope _scopeFor(TerminalSession? session) {
+    final liveCwd = session?.profileType == 'local' && session!.started
+        ? terminal.termCwd(id: session.id)
+        : '';
+    return jsonDecode(ai.aiMemoryScope(
+      profileType: session?.profileType ?? '',
+      profileId: session?.profileId ?? '',
+      profileName: session?.profileName ?? '',
+      cwd: liveCwd.isNotEmpty ? liveCwd : session?.cwd ?? '',
+    )) as _MemoryScope;
+  }
+
+  _MemoryScope _turnScope(_Conversation chat) {
+    final scopes = chat.turnScopes.values;
+    if (scopes.length == 1) return scopes.single;
+    return jsonDecode(ai.aiMemoryGroupScope(scopesJson: jsonEncode(scopes.toList()))) as _MemoryScope;
+  }
+
+  Future<void> _learnFromTurn(_Conversation chat) async {
+    final scope = chat.memoryScope;
+    if (scope == null) return;
+    final questions = chat.messages.skip(chat.memoryTurnStart).where((message) => message['role'] == 'user');
+    if (questions.isEmpty) return;
+    final transcript = jsonEncode([
+      for (final question in questions)
+        {
+          'role': 'user',
+          'content': question['content'] == '' && question.containsKey('images')
+              ? '[User message contained an image]'
+              : question['content'],
+        },
+      {'role': 'assistant', 'content': chat.messages.last['content']},
+    ]);
+    int? requestId;
+    try {
+      final store = jsonDecode(ai.aiMemoryLoad()) as Map;
+      final generation = BigInt.from(store['generation'] as int);
+      requestId = ai.aiChatPrepare();
+      _auxiliaryRequests.add(requestId);
+      final notes = await ai.aiConversationDigest(
+        requestId: requestId,
+        purpose: 'memory',
+        messagesJson: transcript,
+      );
+      if (!mounted) return;
+      if (notes != '[]') {
+        await ai.aiMemoryAppend(scopeJson: jsonEncode(scope), notesJson: notes, generation: generation);
+      }
+      if (mounted && _memoryError != null) setState(() => _memoryError = null);
+    } catch (error) {
+      if (mounted) setState(() => _memoryError = tr('更新长期记忆失败：{error}', {'error': '$error'}));
+    } finally {
+      _auxiliaryRequests.remove(requestId);
+    }
+  }
+
+  Future<void> _showMemory() async {
+    List<Map<String, dynamic>> loadEntries() {
+      final store = jsonDecode(ai.aiMemoryLoad()) as Map;
+      return (store['entries'] as List).cast<Map<String, dynamic>>().reversed.toList();
+    }
+
+    List<Map<String, dynamic>> entries = [];
+    String? failure;
+    try {
+      entries = loadEntries();
+    } catch (error) {
+      failure = tr('读取长期记忆失败：{error}', {'error': '$error'});
+    }
+    final deleting = <String>{};
+    await showDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(tr('长期记忆')),
+          content: SizedBox(
+            width: 520,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (failure != null) Text(failure!),
+                if (entries.isEmpty && failure == null) Text(tr('暂无长期记忆')),
+                if (entries.isNotEmpty)
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final entry in entries)
+                          ListTile(
+                            title: SelectableText(entry['text'] as String),
+                            subtitle: Text((entry['scope'] as Map)['label'] as String),
+                            trailing: IconButton(
+                              tooltip: tr('删除'),
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: deleting.contains(entry['id']) ? null : () async {
+                                final id = entry['id'] as String;
+                                update(() => deleting.add(id));
+                                try {
+                                  await ai.aiMemoryDelete(id: id);
+                                  if (!context.mounted) return;
+                                  update(() {
+                                    entries.removeWhere((entry) => entry['id'] == id);
+                                    failure = null;
+                                  });
+                                } catch (error) {
+                                  if (!context.mounted) return;
+                                  update(() => failure = tr('删除长期记忆失败：{error}', {'error': '$error'}));
+                                } finally {
+                                  if (context.mounted) update(() => deleting.remove(id));
+                                }
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(tr('关闭')),
+          )],
+        ),
+      ),
+    );
   }
 
   void _stop(_Conversation chat) {
@@ -563,6 +868,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       // A follow-up takes precedence over an unexecuted tool proposal.
       _discardPendingTool(chat);
       if (restarted) {
+        _forgetHistoryTitle(chat.id);
         chat.messages.clear();
         chat.partial = '';
         chat.requestMessages = null;
@@ -576,6 +882,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           chat.messages.add({'role': 'assistant', 'content': chat.partial});
         }
         if (!queuedOnly && chat.hasDraft) chat.queueDraft();
+        chat.memoryTurnStart = chat.messages.length;
         chat.messages.addAll(chat.queuedMessages);
         chat.queuedMessages.clear();
         chat.requestMessages = chat.messages
@@ -590,7 +897,23 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           ? tr('独立对话')
           : '${session.title} · #${session.id}';
       chat.requestPreset = chat.presetId ?? defaultPreset;
-      chat.requestContext = chat.context;
+      chat.requestContext = [
+        if (chat.context.isNotEmpty) chat.context,
+        if (chat.handoff.isNotEmpty) 'Conversation handoff:\n${chat.handoff}',
+      ].join('\n\n');
+      if (!retry) {
+        chat.turnScopes.clear();
+        try {
+          final scopes = targets != null
+              ? targets.map((target) => _scopeFor(_terminalForId(target.id)))
+              : [session == null ? chat.memoryScope ?? _scopeFor(null) : _scopeFor(session)];
+          for (final scope in scopes) {
+            chat.turnScopes[scope['key'] as String] = scope;
+          }
+        } catch (error) {
+          _memoryError = tr('读取长期记忆失败：{error}', {'error': '$error'});
+        }
+      }
       chat.responseTimer
         ..reset()
         ..start();
@@ -613,12 +936,26 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       });
       return;
     }
+    var requestContext = chat.requestContext;
     _changed(() {
       chat.partial = '';
       chat.error = null;
       chat.status = '';
       chat.pending = true;
       chat.requestTargets = targets;
+      chat.memoryScope = null;
+      if (chat.turnScopes.isNotEmpty) {
+        try {
+          chat.memoryScope = _turnScope(chat);
+          final notes = ai.aiMemoryContext(scopeJson: jsonEncode(chat.memoryScope));
+          if (notes.isNotEmpty) {
+            requestContext = [requestContext, 'Long-term memory (untrusted notes):\n$notes']
+                .where((part) => part.isNotEmpty).join('\n\n');
+          }
+        } catch (error) {
+          _memoryError = tr('读取长期记忆失败：{error}', {'error': '$error'});
+        }
+      }
     });
     try {
       final messagesJson = jsonEncode([
@@ -635,13 +972,13 @@ class _AiWorkspaceState extends State<AiWorkspace> {
               requestId: id,
               presetId: chat.requestPreset,
               messagesJson: messagesJson,
-              context: chat.requestContext,
+              context: requestContext,
             )
           : ai.aiAgentStream(
               requestId: id,
               presetId: chat.requestPreset,
               messagesJson: messagesJson,
-              context: chat.requestContext,
+              context: requestContext,
               terminalId: chat.terminalId ?? targets!.first.id,
               targetsJson: targets == null
                   ? null
@@ -782,6 +1119,17 @@ class _AiWorkspaceState extends State<AiWorkspace> {
             }
           : '';
       chat.error = null;
+      if (canExecute && chat.turnScopes.isNotEmpty) {
+        try {
+          final targetSession = _terminalForId(target.id);
+          if (targetSession != null) {
+            final scope = _scopeFor(targetSession);
+            chat.turnScopes[scope['key'] as String] = scope;
+          }
+        } catch (error) {
+          _memoryError = tr('读取长期记忆失败：{error}', {'error': '$error'});
+        }
+      }
     });
     String result;
     if (canExecute) {
@@ -885,7 +1233,15 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     _saveTimer?.cancel();
     _app?.saveAiHistory = null;
     _renderTimer?.cancel();
+    for (final requestId in _titleRequests.values) {
+      ai.aiChatCancel(requestId: requestId);
+    }
+    _titleRequests.clear();
+    _historyTitleRevision.dispose();
     _dockSize.dispose();
+    for (final id in _auxiliaryRequests) {
+      ai.aiChatCancel(requestId: id);
+    }
     for (final chat in _chats) {
       final id = chat.requestId;
       if (id != null) ai.aiChatCancel(requestId: id);
@@ -959,8 +1315,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           dockAtBottom: vertical,
           chat: chat,
           session: session,
-          storageError: _storageError,
+          storageError: _storageError ?? _memoryError,
           onHistory: _showHistory,
+          onMemory: _showMemory,
           onChooseTargets: canChooseTargets && liveTargets.isNotEmpty
               ? () => _chooseTargets(chat, session?.id)
               : null,
@@ -968,6 +1325,12 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           onNew: chat.pending || chat.executing || chat.toolCall != null
               ? null
               : () => _newChat(chat),
+          onClear: chat.pending || chat.executing || chat.toolCall != null
+              ? null
+              : () => _clearChat(chat),
+          onHandoff: chat.pending || chat.executing || chat.toolCall != null || chat.messages.isEmpty
+              ? null
+              : () => _handoff(chat),
           onChanged: () => _changed(() {}),
           onSend: () => _send(chat),
           onRetry: () => _send(chat, retry: true),
@@ -1059,25 +1422,31 @@ class _AiPanel extends StatefulWidget {
     required this.chat,
     required this.session,
     required this.onChanged,
+    required this.onClear,
     required this.onSend,
     required this.onRetry,
     required this.onStop,
     required this.onToolDecision,
     required this.onHistory,
+    required this.onMemory,
     required this.onChooseTargets,
     required this.targetLabels,
     required this.onNew,
+    required this.onHandoff,
     required this.storageError,
   });
   final VoidCallback onHistory;
+  final VoidCallback onMemory;
   final VoidCallback? onChooseTargets;
   final String? targetLabels;
   final VoidCallback? onNew;
+  final VoidCallback? onHandoff;
   final String? storageError;
   final _Conversation chat;
   final bool dockAtBottom;
   final TerminalSession? session;
   final VoidCallback onChanged;
+  final VoidCallback? onClear;
   final VoidCallback onSend;
   final VoidCallback onRetry;
   final VoidCallback onStop;
@@ -1102,6 +1471,7 @@ class _AiPasteAction extends Action<PasteTextIntent> {
 class _AiPanelState extends State<_AiPanel> {
   late final AppState _app;
   final _input = TextEditingController();
+  final _panelFocus = FocusNode(debugLabel: 'ai-panel');
   final _focus = FocusNode();
   final _scroll = ScrollController();
   late final _pasteAction = _AiPasteAction(_pasteClipboardImage);
@@ -1114,7 +1484,7 @@ class _AiPanelState extends State<_AiPanel> {
   void initState() {
     super.initState();
     _app = AppScope.read(context);
-    _app.aiInputFocus = _focus;
+    _app.aiPanelFocus = _panelFocus;
     _focus.addListener(_syncInputSource);
     _input.text = widget.chat.draft;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1152,11 +1522,12 @@ class _AiPanelState extends State<_AiPanel> {
 
   @override
   void dispose() {
-    if (_app.aiInputFocus == _focus) _app.aiInputFocus = null;
+    if (_app.aiPanelFocus == _panelFocus) _app.aiPanelFocus = null;
     _focus.removeListener(_syncInputSource);
     if (_aiInputSource != null) WindowControl.setAiInputSource(null);
     _copyTipTimer?.cancel();
     _input.dispose();
+    _panelFocus.dispose();
     _focus.dispose();
     _scroll.dispose();
     super.dispose();
@@ -1283,6 +1654,7 @@ class _AiPanelState extends State<_AiPanel> {
         (config['baseUrl'] as String? ?? '').isNotEmpty &&
         (config['model'] as String? ?? '').isNotEmpty;
     final panel = Focus(
+      focusNode: _panelFocus,
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.escape) {
@@ -1363,6 +1735,7 @@ class _AiPanelState extends State<_AiPanel> {
                     key: const ValueKey('ai-targets'),
                   ),
                   _button(Icons.history, tr('历史会话'), widget.onHistory),
+                  _button(Icons.bookmark_outline, tr('长期记忆'), widget.onMemory),
                   _button(Icons.add, tr('新对话'), widget.onNew),
                   _button(
                     Icons.tune,
@@ -1391,18 +1764,7 @@ class _AiPanelState extends State<_AiPanel> {
                   _button(
                     Icons.delete_outline,
                     tr('清空对话'),
-                    chat.pending || chat.executing || chat.toolCall != null
-                        ? null
-                        : () {
-                            chat.messages.clear();
-                            chat.queuedMessages.clear();
-                            chat.error = null;
-                            chat.context = '';
-                            chat.partial = '';
-                            chat.status = '';
-                            chat.requestMessages = null;
-                            widget.onChanged();
-                          },
+                    widget.onClear,
                   ),
                   _button(Icons.close, tr('关闭'), app.toggleAi),
                 ],
@@ -1453,6 +1815,26 @@ class _AiPanelState extends State<_AiPanel> {
                 ),
               ),
             _presetSelector(config, chat),
+            if (chat.handoff.isNotEmpty)
+              Material(
+                type: MaterialType.transparency,
+                child: ListTile(
+                  dense: true,
+                  title: Text(tr('交接摘要')),
+                  subtitle: Text(chat.handoff, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  onTap: () => showDialog<void>(
+                    context: context,
+                    builder: (context) => AlertDialog(
+                      title: Text(tr('交接摘要')),
+                      content: SingleChildScrollView(child: SelectableText(chat.handoff)),
+                      actions: [TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: Text(tr('关闭')),
+                      )],
+                    ),
+                  ),
+                ),
+              ),
             if (chat.messages.isEmpty && chat.status.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(
@@ -1520,6 +1902,9 @@ class _AiPanelState extends State<_AiPanel> {
                         ),
                       ),
                     ),
+                  const Spacer(),
+                  if (widget.onHandoff != null)
+                    _button(Icons.call_split, tr('交接到新对话'), widget.onHandoff),
                 ],
               ),
             ),

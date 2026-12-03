@@ -92,6 +92,78 @@ pub async fn ai_chat_stream(
     }
 }
 
+pub async fn ai_conversation_digest(
+    request_id: u32,
+    purpose: String,
+    messages_json: String,
+) -> Result<String, String> {
+    let config = match cterm_core::config::load() {
+        Ok(config) => config,
+        Err(error) => {
+            cterm_core::ai::discard_chat(request_id);
+            return Err(error);
+        }
+    };
+    let result =
+        cterm_core::ai_digest::summarize(request_id, &config.ai, &purpose, &messages_json).await;
+    if result.is_err() {
+        cterm_core::ai::discard_chat(request_id);
+    }
+    result
+}
+
+#[frb(sync)]
+pub fn ai_memory_scope(
+    profile_type: String,
+    profile_id: String,
+    profile_name: String,
+    cwd: String,
+) -> String {
+    serde_json::to_string(&cterm_core::ai_memory::scope(
+        &profile_type,
+        &profile_id,
+        &profile_name,
+        &cwd,
+    ))
+    .expect("AI memory scope always serializes")
+}
+
+#[frb(sync)]
+pub fn ai_memory_group_scope(scopes_json: String) -> Result<String, String> {
+    let scopes = serde_json::from_str(&scopes_json)
+        .map_err(|error| format!("AI memory scopes JSON is invalid: {error}"))?;
+    let scope = cterm_core::ai_memory::group_scope(scopes);
+    serde_json::to_string(&scope).map_err(|error| error.to_string())
+}
+
+#[frb(sync)]
+pub fn ai_memory_load() -> Result<String, String> {
+    cterm_core::ai_memory::load()
+}
+
+#[frb(sync)]
+pub fn ai_memory_context(scope_json: String) -> Result<String, String> {
+    let scope = serde_json::from_str(&scope_json)
+        .map_err(|error| format!("AI memory scope JSON is invalid: {error}"))?;
+    cterm_core::ai_memory::context(&scope)
+}
+
+pub async fn ai_memory_append(
+    scope_json: String,
+    notes_json: String,
+    generation: u64,
+) -> Result<(), String> {
+    let scope = serde_json::from_str(&scope_json)
+        .map_err(|error| format!("AI memory scope JSON is invalid: {error}"))?;
+    let notes = serde_json::from_str(&notes_json)
+        .map_err(|error| format!("AI memory notes JSON is invalid: {error}"))?;
+    cterm_core::ai_memory::append(scope, notes, generation)
+}
+
+pub async fn ai_memory_delete(id: String) -> Result<(), String> {
+    cterm_core::ai_memory::delete(&id)
+}
+
 #[frb(sync)]
 pub fn ai_status() -> bool {
     cterm_core::ai::has_api_key()
@@ -142,7 +214,9 @@ pub async fn ai_agent_stream(
     };
     if !has_terminal {
         cterm_core::ai::discard_chat(request_id);
-        return Err(cterm_core::i18n::tr("所选目标终端已关闭或不存在，请重新选择"));
+        return Err(cterm_core::i18n::tr(
+            "所选目标终端已关闭或不存在，请重新选择",
+        ));
     }
     let normalized_targets = explicit_targets
         .as_ref()

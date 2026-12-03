@@ -87,8 +87,9 @@ class AppState extends ChangeNotifier {
   double fontSizeDelta = 0;
   bool fullScreen = false;
   bool aiVisible = false;
-  /// Registered by the AI composer so terminal rebuilds preserve its keyboard focus.
-  FocusNode? aiInputFocus;
+  /// Registered by the AI panel so terminal rebuilds preserve its keyboard focus.
+  /// `hasFocus` also covers a focused descendant such as an AI response selection.
+  FocusNode? aiPanelFocus;
   VoidCallback? saveAiHistory;
 
   void toggleAi() {

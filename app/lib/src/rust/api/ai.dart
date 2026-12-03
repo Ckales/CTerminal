@@ -27,6 +27,49 @@ Stream<AiChatEvent> aiChatStream({
   context: context,
 );
 
+Future<String> aiConversationDigest({
+  required int requestId,
+  required String purpose,
+  required String messagesJson,
+}) => RustLib.instance.api.crateApiAiAiConversationDigest(
+  requestId: requestId,
+  purpose: purpose,
+  messagesJson: messagesJson,
+);
+
+String aiMemoryScope({
+  required String profileType,
+  required String profileId,
+  required String profileName,
+  required String cwd,
+}) => RustLib.instance.api.crateApiAiAiMemoryScope(
+  profileType: profileType,
+  profileId: profileId,
+  profileName: profileName,
+  cwd: cwd,
+);
+
+String aiMemoryGroupScope({required String scopesJson}) =>
+    RustLib.instance.api.crateApiAiAiMemoryGroupScope(scopesJson: scopesJson);
+
+String aiMemoryLoad() => RustLib.instance.api.crateApiAiAiMemoryLoad();
+
+String aiMemoryContext({required String scopeJson}) =>
+    RustLib.instance.api.crateApiAiAiMemoryContext(scopeJson: scopeJson);
+
+Future<void> aiMemoryAppend({
+  required String scopeJson,
+  required String notesJson,
+  required BigInt generation,
+}) => RustLib.instance.api.crateApiAiAiMemoryAppend(
+  scopeJson: scopeJson,
+  notesJson: notesJson,
+  generation: generation,
+);
+
+Future<void> aiMemoryDelete({required String id}) =>
+    RustLib.instance.api.crateApiAiAiMemoryDelete(id: id);
+
 bool aiStatus() => RustLib.instance.api.crateApiAiAiStatus();
 
 Future<void> aiSetApiKey({required String value}) =>

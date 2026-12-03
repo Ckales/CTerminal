@@ -337,8 +337,10 @@ class _WorkspaceState extends State<_Workspace> {
             }
             final action = app.actionFor(event);
             if (action == null) return KeyEventResult.ignored;
+            // Let Flutter's selection/text actions handle shortcuts while the AI panel owns focus.
             // 设置页里的文本框自己处理复制粘贴
-            if (app.activeTab is! TerminalTab && const {'copy', 'paste', 'select-all'}.contains(action)) {
+            if ((app.activeTab is! TerminalTab || app.aiPanelFocus?.hasFocus == true) &&
+                const {'copy', 'paste', 'select-all'}.contains(action)) {
               return KeyEventResult.ignored;
             }
             return app.runAction(action) ? KeyEventResult.handled : KeyEventResult.ignored;

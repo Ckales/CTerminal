@@ -25,7 +25,108 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _FakeApi extends Fake implements RustLibApi {
   String history = '[]';
+  String memory = '{"generation":0,"entries":[]}';
+  int nextMemoryId = 1;
   bool failHistoryLoad = false;
+  Completer<String>? nextHistoryTitle;
+  final memoryAppends = <({String scopeJson, String notesJson, BigInt generation})>[];
+  final memoryDeletes = <String>[];
+  final conversationDigests = <({int requestId, String purpose, String messagesJson})>[];
+  final digestResponses = <String, String>{};
+
+  Iterable<({int requestId, String purpose, String messagesJson})>
+  get titleRequests =>
+      conversationDigests.where((call) => call.purpose == 'title');
+
+  @override
+  String crateApiAiAiMemoryScope({
+    required String profileType,
+    required String profileId,
+    required String profileName,
+    required String cwd,
+  }) => jsonEncode({
+    'key': '$profileType/$profileId/$cwd',
+    'label': '$profileName · $cwd',
+  });
+
+  @override
+  String crateApiAiAiMemoryGroupScope({required String scopesJson}) {
+    final scopes = (jsonDecode(scopesJson) as List)
+        .map((scope) => Map<String, dynamic>.from(scope as Map))
+        .toList();
+    return jsonEncode({
+      'key': 'group:${scopes.map((scope) => scope['key']).join('|')}',
+      'label': scopes.map((scope) => scope['label']).join('、'),
+    });
+  }
+
+  @override
+  String crateApiAiAiMemoryLoad() => memory;
+
+  @override
+  String crateApiAiAiMemoryContext({required String scopeJson}) {
+    final requestedScope = jsonDecode(scopeJson) as Map<String, dynamic>;
+    final entries = (jsonDecode(memory)['entries'] as List)
+        .where((entry) =>
+            ((entry as Map)['scope'] as Map?)?['key'] == requestedScope['key'])
+        .map((entry) => (entry as Map)['text'] as String)
+        .toList();
+    return entries.isEmpty ? '' : jsonEncode(entries);
+  }
+
+  @override
+  Future<void> crateApiAiAiMemoryAppend({
+    required String scopeJson,
+    required String notesJson,
+    required BigInt generation,
+  }) async {
+    memoryAppends.add((
+      scopeJson: scopeJson,
+      notesJson: notesJson,
+      generation: generation,
+    ));
+    final data = Map<String, dynamic>.from(jsonDecode(memory) as Map);
+    final scope = jsonDecode(scopeJson) as Map<String, dynamic>;
+    final notes = jsonDecode(notesJson) as List;
+    final entries = List<Map<String, dynamic>>.from(
+      (data['entries'] as List).map((entry) => Map<String, dynamic>.from(entry as Map)),
+    );
+    for (final note in notes) {
+      final text = note is String ? note : (note as Map)['text'] as String?;
+      if (text == null || text.trim().isEmpty) continue;
+      entries.add({
+        'id': 'memory-${nextMemoryId++}',
+        'scope': scope,
+        'text': text,
+      });
+    }
+    memory = jsonEncode({'generation': generation.toInt(), 'entries': entries});
+  }
+
+  @override
+  Future<void> crateApiAiAiMemoryDelete({required String id}) async {
+    memoryDeletes.add(id);
+    final data = Map<String, dynamic>.from(jsonDecode(memory) as Map);
+    final entries = (data['entries'] as List)
+        .where((entry) => (entry as Map)['id'] != id)
+        .toList();
+    memory = jsonEncode({'generation': (data['generation'] as int) + 1, 'entries': entries});
+  }
+
+  @override
+  Future<String> crateApiAiAiConversationDigest({
+    required int requestId,
+    required String purpose,
+    required String messagesJson,
+  }) async {
+    conversationDigests.add((
+      requestId: requestId,
+      purpose: purpose,
+      messagesJson: messagesJson,
+    ));
+    if (purpose == 'title') return nextHistoryTitle?.future ?? '';
+    return digestResponses[purpose] ?? (purpose == 'handoff' ? '## Handoff summary' : '[]');
+  }
 
   @override
   String crateApiAiAiHistoryLoad() {
@@ -240,6 +341,31 @@ class _FakeApi extends Fake implements RustLibApi {
     required int id,
     required terminal.TermSize size,
   }) {}
+
+  @override
+  void crateApiTerminalTermSelectStart({
+    required int id,
+    required int col,
+    required int row,
+    required bool rightHalf,
+    required int kind,
+  }) {}
+
+  @override
+  void crateApiTerminalTermSelectUpdate({
+    required int id,
+    required int col,
+    required int row,
+    required bool rightHalf,
+  }) {}
+
+  @override
+  bool crateApiTerminalTermMoveCommandCursor({
+    required int id,
+    required int col,
+    required int row,
+    required bool rightHalf,
+  }) => false;
 }
 
 Map<String, dynamic> _config({bool service = true}) => {
@@ -317,6 +443,12 @@ void main() {
 
   setUp(() {
     api.history = '[]';
+    api.memory = '{"generation":0,"entries":[]}';
+    api.nextMemoryId = 1;
+    api.memoryAppends.clear();
+    api.memoryDeletes.clear();
+    api.conversationDigests.clear();
+    api.digestResponses.clear();
     api.failHistoryLoad = false;
     api.hasApiKey = true;
     api.chats.clear();
@@ -661,6 +793,79 @@ void main() {
     expect(jsonDecode(api.history), isEmpty);
     await tester.tap(find.text('关闭').last);
     await tester.pumpAndSettle();
+    app.dispose();
+  });
+
+  testWidgets('对话标题生成后更新已打开的历史列表并保存', (tester) async {
+    final result = Completer<String>();
+    api.nextHistoryTitle = result;
+    addTearDown(() => api.nextHistoryTitle = null);
+    final app = await mountWorkspace(tester);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), '4');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    api.chats.single.events
+      ..add(const ai.AiChatEvent(kind: 'delta', text: '第四项是重启应用。'))
+      ..add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump();
+    expect(jsonDecode(api.titleRequests.single.messagesJson), containsAll([
+      containsPair('content', '4'),
+      containsPair('content', '第四项是重启应用。'),
+    ]));
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    final before = (jsonDecode(api.history) as List).single as Map;
+    result.complete('重启应用');
+    await tester.pumpAndSettle();
+    expect(find.text('重启应用'), findsOneWidget);
+    final after = (jsonDecode(api.history) as List).single as Map;
+    expect(after['title'], '重启应用');
+    expect(after['updatedAt'], before['updatedAt']);
+    await tester.tap(find.text('重启应用'));
+    await tester.pumpAndSettle();
+    expect(api.titleRequests, hasLength(1));
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), '待发送草稿');
+    await tester.tap(find.byTooltip('清空对话'));
+    await tester.pumpAndSettle();
+    await app.saveState();
+    final cleared = (jsonDecode(api.history) as List).single as Map;
+    expect(cleared['title'], isNull);
+    expect(cleared['draft'], '待发送草稿');
+    app.dispose();
+  });
+
+  testWidgets('旧会话按打开补标题，删除后忽略迟到的标题', (tester) async {
+    final result = Completer<String>();
+    api.nextHistoryTitle = result;
+    addTearDown(() => api.nextHistoryTitle = null);
+    api.history = jsonEncode([
+      {
+        'id': 'old-conversation',
+        'messages': [
+          {'role': 'user', 'content': '4'},
+          {'role': 'assistant', 'content': '第四项是检查日志。'},
+        ],
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    expect(api.titleRequests, isEmpty);
+    await tester.tap(find.text('4'));
+    await tester.pumpAndSettle();
+    final request = api.titleRequests.single;
+    expect(request.messagesJson, contains('第四项是检查日志。'));
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('删除会话'));
+    await tester.pumpAndSettle();
+    expect(api.cancelledIds, contains(request.requestId));
+    result.complete('检查日志');
+    await tester.pumpAndSettle();
+    expect(find.text('暂无历史会话'), findsOneWidget);
+    expect(jsonDecode(api.history), isEmpty);
     app.dispose();
   });
 
@@ -1117,6 +1322,215 @@ void main() {
       TargetPlatform.windows,
     }),
   );
+
+  testWidgets('AI 回复选择后应用重建仍可用 Cmd+C 复制', (tester) async {
+    final session = _session('shell');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [session],
+      startSessions: true,
+      child: Builder(
+        builder: (context) {
+          final tab = AppScope.of(context).activeTab;
+          return tab is TerminalTab
+              ? SplitView(tab: tab, visible: true)
+              : const SizedBox.shrink();
+        },
+      ),
+    );
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'explain');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    api.agentChats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'Copyable response.'),
+    );
+    api.agentChats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+
+    String? clipboard;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final response = find.text('Copyable response.', findRichText: true);
+    final bounds = tester.getRect(response);
+    final mouse = await tester.startGesture(
+      bounds.centerLeft + const Offset(1, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.moveTo(bounds.centerRight - const Offset(1, 0));
+    await mouse.up();
+    await tester.pump();
+    expect(app.aiPanelFocus?.hasFocus, isTrue);
+
+    app.notifyListeners();
+    await tester.pump();
+    expect(app.aiPanelFocus?.hasFocus, isTrue);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump();
+
+    expect(clipboard, 'Copyable response.');
+    expect(app.aiPanelFocus?.hasFocus, isTrue);
+
+    final terminalView = find.byType(TerminalView);
+    await tester.tapAt(tester.getTopLeft(terminalView) + const Offset(20, 40));
+    await tester.pump();
+    expect(app.aiPanelFocus?.hasFocus, isFalse);
+    final terminalFocus = find.byWidgetPredicate(
+      (widget) =>
+          widget is Focus && widget.focusNode?.debugLabel == 'terminal',
+    );
+    expect(tester.widget<Focus>(terminalFocus).focusNode!.hasFocus, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+
+  testWidgets('交接摘要可预览，新对话保留旧会话并携带摘要', (tester) async {
+    final app = await mountWorkspace(tester);
+    api.digestResponses['handoff'] = 'Keep the constraints and current findings.';
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'analyze this');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'The answer so far.'),
+    );
+    api.chats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('交接到新对话'));
+    await tester.pumpAndSettle();
+    expect(find.text('Keep the constraints and current findings.'), findsOneWidget);
+    final handoffDigest = api.conversationDigests.singleWhere(
+      (request) => request.purpose == 'handoff',
+    );
+    final handoffTranscript =
+        jsonDecode(handoffDigest.messagesJson) as List;
+    expect(handoffTranscript.map((message) => message['role']), [
+      'user',
+      'assistant',
+    ]);
+
+    await tester.tap(find.text('创建新对话'));
+    await tester.pumpAndSettle();
+    expect(find.text('The answer so far.'), findsNothing);
+    final history = jsonDecode(api.history) as List;
+    final savedOldConversation = history.singleWhere(
+      (record) => (record['messages'] as List).any(
+        (message) => message['content'] == 'The answer so far.',
+      ),
+    );
+    expect(
+      (savedOldConversation['messages'] as List).map((message) => message['content']),
+      containsAll(['analyze this', 'The answer so far.']),
+    );
+
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'continue');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.chats, hasLength(2));
+    expect(
+      api.chats.last.context,
+      contains('Conversation handoff:\nKeep the constraints and current findings.'),
+    );
+    app.dispose();
+  });
+
+  testWidgets('自动长期记忆排除工具记录、按作用域注入，删除后不再注入', (tester) async {
+    final first = _session('local-one');
+    final app = await mountWorkspace(
+      tester,
+      sessions: [first],
+      startSessions: true,
+    );
+    api.digestResponses['memory'] = jsonEncode([
+      'Use example.com for documentation URLs.',
+    ]);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'inspect project');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    _emitToolCall(
+      api.agentChats.single.events,
+      name: 'read_terminal_screen',
+      toolArguments: {'scrollback_offset': 0},
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump();
+    expect(api.screenReads, hasLength(1));
+    expect(api.agentChats, hasLength(2));
+    api.agentChats.last.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'Use example.com in docs.'),
+    );
+    api.agentChats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+
+    final memoryDigest = api.conversationDigests.singleWhere(
+      (request) => request.purpose == 'memory',
+    );
+    final memoryTranscript = jsonDecode(memoryDigest.messagesJson) as List;
+    expect(memoryTranscript.map((message) => message['role']), [
+      'user',
+      'assistant',
+    ]);
+    expect(memoryTranscript.any((message) => message.containsKey('tool_calls')), isFalse);
+    expect(api.memoryAppends, hasLength(1));
+    final savedScope = jsonDecode(api.memoryAppends.single.scopeJson) as Map;
+    expect(savedScope['key'], 'local/local-one//tmp');
+    expect(
+      jsonDecode(api.memoryAppends.single.notesJson),
+      ['Use example.com for documentation URLs.'],
+    );
+
+    await tester.tap(find.byTooltip('新对话'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'follow up');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.agentChats, hasLength(3));
+    expect(api.agentChats.last.context, contains('Use example.com for documentation URLs.'));
+
+    api.digestResponses['memory'] = '[]';
+    api.agentChats.last.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: 'No additional durable facts.'),
+    );
+    api.agentChats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('长期记忆'));
+    await tester.pumpAndSettle();
+    expect(find.text('Use example.com for documentation URLs.'), findsOneWidget);
+    expect(find.text('local-one · /tmp'), findsOneWidget);
+    await tester.tap(find.byTooltip('删除'));
+    await tester.pumpAndSettle();
+    expect(api.memoryDeletes, ['memory-1']);
+    expect(find.text('Use example.com for documentation URLs.'), findsNothing);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('新对话'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'after deletion');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.agentChats, hasLength(4));
+    expect(api.agentChats.last.context, isNot(contains('Use example.com for documentation URLs.')));
+    app.dispose();
+  });
 
   testWidgets('SDK 状态事件显示安装进度且不结束请求', (tester) async {
     final app = await mountWorkspace(tester);

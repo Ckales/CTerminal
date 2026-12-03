@@ -6,6 +6,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:cterminal/app_state.dart';
 import 'package:cterminal/i18n.dart';
@@ -15,12 +16,14 @@ import 'package:cterminal/src/rust/api/terminal.dart';
 import 'package:cterminal/src/rust/frb_generated.dart';
 import 'package:cterminal/terminal/terminal_session.dart';
 import 'package:cterminal/terminal/terminal_painter.dart';
+import 'package:cterminal/terminal/terminal_view.dart';
 import 'package:cterminal/ui/app_shell.dart';
 import 'package:cterminal/ui/settings/profiles_page.dart';
 import 'package:cterminal/ui/tab_split_drag.dart';
 import 'package:cterminal/window_control.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -112,7 +115,7 @@ void main() {
     await RustLib.init(externalLibrary: ExternalLibrary.open(_dylib));
   });
 
-  Future<AppState> boot(WidgetTester tester, {Map<String, Object>? profile}) async {
+  Future<AppState> boot(WidgetTester tester, {Map<String, Object>? profile, Key? captureKey}) async {
     final shell = profile ?? _shProfile;
     final config = jsonDecode(rust.configDefaults()) as Map<String, dynamic>;
     config['application']['enableWelcomeTab'] = false;
@@ -124,7 +127,8 @@ void main() {
     await tester.runAsync(app.reloadProfiles);
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(WindowControl.channel, (call) async => null);
     await tester.binding.setSurfaceSize(const Size(1000, 640));
-    await tester.pumpWidget(CTerminalApp(state: app));
+    final window = CTerminalApp(state: app);
+    await tester.pumpWidget(captureKey == null ? window : RepaintBoundary(key: captureKey, child: window));
     await waitFor(tester, () => app.activeSession != null, what: '首个标签页');
     _watched = app.activeSession;
     await waitFor(tester, () => app.activeSession?.frame != null && screen(app.activeSession!).contains(r'$'), what: 'shell 提示符');
@@ -132,6 +136,68 @@ void main() {
   }
 
   group('真实内核', () {
+    testWidgets('三窗格的非整数分割位置在拖动前后均无透明缝隙', (tester) async {
+      const captureKey = ValueKey('split-capture');
+      final app = await boot(tester, captureKey: captureKey);
+      try {
+        await app.split(SplitSide.bottom);
+        await app.split(SplitSide.bottom);
+        final tab = app.activeTab! as TerminalTab;
+        final leaves = [for (final session in tab.sessions) LeafNode(session)];
+        tab.tree.root = SplitNode(
+          vertical: true,
+          ratios: [0.6389352413700141, 0.3610647586299859],
+          children: [SplitNode(vertical: true, children: leaves.take(2).toList()), leaves.last],
+        );
+        await tester.pump();
+        final panes = find.byType(TerminalView);
+        expect(panes, findsNWidgets(3));
+
+        Future<void> expectOpaqueDividers(double pixelRatio) async {
+          final rects = [for (var i = 0; i < 3; i++) tester.getRect(panes.at(i))];
+          final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(captureKey));
+          final minimumAlphas = await tester.runAsync(() async {
+            final image = await boundary.toImage(pixelRatio: pixelRatio);
+            try {
+              final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+              final alphas = <int>[];
+              for (var i = 0; i + 1 < rects.length; i++) {
+                final upper = rects[i];
+                final lower = rects[i + 1];
+                final left = ((upper.left + upper.width / 10) * pixelRatio).floor();
+                final right = ((upper.right - upper.width / 10) * pixelRatio).ceil();
+                var minimum = 255;
+                for (var y = (upper.bottom * pixelRatio).floor(); y < (lower.top * pixelRatio).ceil(); y++) {
+                  for (var x = left; x < right; x++) {
+                    final alpha = bytes.getUint8((y * image.width + x) * 4 + 3);
+                    if (alpha < minimum) minimum = alpha;
+                  }
+                }
+                alphas.add(minimum);
+              }
+              return alphas;
+            } finally {
+              image.dispose();
+            }
+          });
+          expect(minimumAlphas, [255, 255], reason: '分割区域在 $pixelRatio 倍像素密度应完全不透明');
+        }
+
+        await expectOpaqueDividers(1);
+        await expectOpaqueDividers(2);
+        final divider = find.byWidgetPredicate((widget) => widget is MouseRegion && widget.cursor == SystemMouseCursors.resizeRow);
+        final before = tester.getRect(panes.first).height;
+        await tester.drag(divider.first, const Offset(0, 47.37));
+        await tester.pump();
+        expect(tester.getRect(panes.first).height, greaterThan(before));
+        await expectOpaqueDividers(1);
+        await expectOpaqueDividers(2);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      }
+    });
+
     for (final key in [LogicalKeyboardKey.enter, LogicalKeyboardKey.numpadEnter]) {
       testWidgets('多行粘贴弹窗可用 ${key.keyLabel} 确认，确认键不进入终端', (tester) async {
         final app = await boot(tester);
@@ -431,6 +497,42 @@ void main() {
       await press(tester, LogicalKeyboardKey.arrowRight);
       await waitFor(tester, () => count(r'$ echo history-marker') == 3, what: '→ 补全第一项');
 
+      await tester.pumpWidget(const SizedBox());
+      app.dispose();
+    });
+
+    testWidgets('点击终端暂时隐藏历史命令建议，继续编辑时恢复', (tester) async {
+      final app = await boot(tester);
+      final session = app.activeSession!;
+      final suggestion = find.text('→');
+
+      tester.testTextInput.enterText('echo click-history');
+      await waitFor(tester, () => screen(session).contains(r'$ echo click-history'), what: '历史命令回显');
+      await press(tester, LogicalKeyboardKey.enter);
+      await waitFor(tester, () => screen(session).split('\n').contains('click-history'), what: '历史命令执行');
+
+      tester.testTextInput.enterText('echo click');
+      await waitFor(tester, () => suggestion.evaluate().isNotEmpty, what: '建议弹框');
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      await tester.tapAt(tester.getCenter(find.byType(TerminalView)), kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(suggestion, findsNothing);
+
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(suggestion, findsNothing);
+      expect(session.frame!.suggestions, contains('echo click-history'));
+
+      await sendDeltas(tester, [delta('', '-', 0, 0)]);
+      await waitFor(tester, () => screen(session).split('\n').lastWhere((row) => row.isNotEmpty) == r'$ echo click-', what: '继续输入且未误补全');
+      expect(suggestion, findsOneWidget);
+
+      await tester.tapAt(tester.getCenter(suggestion), kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(suggestion, findsNothing);
+
+      await press(tester, LogicalKeyboardKey.backspace);
+      await waitFor(tester, () => screen(session).split('\n').lastWhere((row) => row.isNotEmpty) == r'$ echo click', what: '退格编辑');
+      expect(suggestion, findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       app.dispose();
     });
