@@ -126,14 +126,30 @@ impl server::Handler for TestServer {
             return Ok(());
         }
         let text = String::from_utf8_lossy(data).to_string();
-        if text.contains("bye") {
-            session.exit_status_request(channel, 0)?;
-            session.eof(channel)?;
-            session.close(channel)?;
-            return Ok(());
+        match text.trim_end_matches('\r') {
+            "bye" => {
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            "eof-first" => {
+                session.eof(channel)?;
+                session.exit_status_request(channel, 7)?;
+                session.close(channel)?;
+            }
+            "disconnect" => {
+                session.disconnect(russh::Disconnect::ByApplication, "test disconnect", "")?;
+            }
+            "exit-signal" => {
+                session.exit_signal_request(channel, russh::Sig::TERM, false, "", "")?;
+                session.close(channel)?;
+            }
+            "close-without-status" => session.close(channel)?,
+            _ => {
+                let echoed = text.replace('\r', "\r\n");
+                session.data(channel, echoed.into_bytes())?;
+            }
         }
-        let echoed = text.replace('\r', "\r\n");
-        session.data(channel, echoed.into_bytes())?;
         Ok(())
     }
 }
@@ -545,6 +561,42 @@ fn connected(port: u16, dir: &std::path::Path) -> Client {
     client.type_line("n");
     client.wait_for("welcome to test");
     client
+}
+
+#[test]
+fn ssh_eof_before_exit_status_does_not_hide_shell_error() {
+    let (port, _) = start_server();
+    let dir = std::env::temp_dir().join(format!("cterm-ssh-eof-{}", std::process::id()));
+    let client = connected(port, &dir);
+    client.type_line("eof-first");
+    assert_eq!(client.wait_exit(), "远端 shell 已退出，退出码 7");
+}
+
+#[test]
+fn ssh_connection_loss_without_exit_status_is_not_a_clean_exit() {
+    let (port, _) = start_server();
+    let dir = std::env::temp_dir().join(format!("cterm-ssh-drop-{}", std::process::id()));
+    let client = connected(port, &dir);
+    client.type_line("disconnect");
+    assert_eq!(client.wait_exit(), "连接已断开");
+}
+
+#[test]
+fn ssh_shell_terminated_by_signal_is_not_a_clean_exit() {
+    let (port, _) = start_server();
+    let dir = std::env::temp_dir().join(format!("cterm-ssh-signal-{}", std::process::id()));
+    let client = connected(port, &dir);
+    client.type_line("exit-signal");
+    assert_eq!(client.wait_exit(), "远端 shell 因信号终止");
+}
+
+#[test]
+fn ssh_channel_close_without_optional_exit_status_remains_clean() {
+    let (port, _) = start_server();
+    let dir = std::env::temp_dir().join(format!("cterm-ssh-close-{}", std::process::id()));
+    let client = connected(port, &dir);
+    client.type_line("close-without-status");
+    assert_eq!(client.wait_exit(), "");
 }
 
 #[test]

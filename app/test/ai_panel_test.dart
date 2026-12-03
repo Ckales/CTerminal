@@ -8,11 +8,13 @@ import 'package:cterminal/src/rust/api/ai.dart' as ai;
 import 'package:cterminal/src/rust/api/terminal.dart' as terminal;
 import 'package:cterminal/src/rust/frb_generated.dart';
 import 'package:cterminal/terminal/terminal_session.dart';
+import 'package:cterminal/terminal/terminal_view.dart';
 import 'package:cterminal/theme.dart';
 import 'package:cterminal/ui/ai_workspace.dart';
 import 'package:cterminal/ui/settings/ai_page.dart';
 import 'package:cterminal/ui/settings/settings_page.dart';
 import 'package:cterminal/ui/settings/widgets.dart';
+import 'package:cterminal/ui/split_view.dart';
 import 'package:cterminal/window_control.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart'
@@ -229,12 +231,26 @@ class _FakeApi extends Fake implements RustLibApi {
     closedTerminalIds.add(id);
     _terminalEvents.remove(id)?.close();
   }
+
+  @override
+  terminal.TermFrame? crateApiTerminalTermFrame({required int id}) => null;
+
+  @override
+  void crateApiTerminalTermResize({
+    required int id,
+    required terminal.TermSize size,
+  }) {}
 }
 
 Map<String, dynamic> _config({bool service = true}) => {
   'hotkeys': <String, dynamic>{},
   'application': <String, dynamic>{'englishInputOnActivate': false},
   'appearance': <String, dynamic>{},
+  'terminal': <String, dynamic>{
+    'font': 'monospace',
+    'fontSize': 14,
+    'lineHeight': 1,
+  },
   'ai': <String, dynamic>{
     'baseUrl': service ? 'https://api.example.com/v1' : '',
     'model': service ? 'test-model' : '',
@@ -1780,6 +1796,67 @@ void main() {
     );
     await tester.tap(find.text('完成'));
     await tester.pumpAndSettle();
+    app.dispose();
+  });
+
+  testWidgets('AI 回复期间上方 SSH 断开，保留两个窗格并显示重新连接', (tester) async {
+    final app = await mountWorkspace(
+      tester,
+      child: Builder(
+        builder: (context) {
+          final tab = AppScope.of(context).activeTab;
+          return tab is TerminalTab
+              ? SplitView(tab: tab, visible: true)
+              : const SizedBox.shrink();
+        },
+      ),
+    );
+    await app.newTab(
+      profile: {
+        'id': 'quick:ssh',
+        'name': 'SSH',
+        'type': 'ssh',
+        'behaviorOnSessionEnd': 'auto',
+      },
+    );
+    final tab = app.activeTab! as TerminalTab;
+    final upper = tab.focused;
+    await app.split(SplitSide.bottom);
+    final lower = tab.focused;
+    app.focusPane(tab, upper);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'question');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final chat = api.agentChats.single;
+    expect(chat.terminalId, upper.id);
+
+    api._terminalEvents[upper.id]!.add(
+      const terminal.TermEvent(kind: 'exit', text: '连接已断开'),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final terminalViews = find.byType(TerminalView);
+    expect(terminalViews, findsNWidgets(2));
+    expect(
+      tester.getTopLeft(terminalViews.first).dy,
+      lessThan(tester.getTopLeft(terminalViews.last).dy),
+    );
+    expect(tab.sessions, [upper, lower]);
+    expect(upper.exited, isTrue);
+    expect(lower.exited, isFalse);
+    expect(api.closedTerminalIds, isEmpty);
+    expect(find.text('连接已断开'), findsOneWidget);
+    expect(find.text('重新连接 (Enter)'), findsOneWidget);
+
+    chat.events.add(const ai.AiChatEvent(kind: 'delta', text: 'answer'));
+    chat.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+    expect(find.text('answer'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
   });
 

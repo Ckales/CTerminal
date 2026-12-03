@@ -134,6 +134,7 @@ fn english(source: &str) -> Option<&'static str> {
         "启动 shell 失败：{err}" => "Failed to start shell: {err}",
         "连接已断开" => "Disconnected",
         "远端 shell 已退出，退出码 {code}" => "Remote shell exited with code {code}",
+        "远端 shell 因信号终止" => "Remote shell terminated by a signal",
         "跳板机层级过深，可能存在循环引用" => "Too many jump hosts; there may be a loop",
         "找不到跳板机配置" => "Jump host profile not found",
         "跳板机必须是 SSH 配置" => "The jump host must be an SSH profile",

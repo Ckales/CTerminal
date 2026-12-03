@@ -594,7 +594,7 @@ impl Job {
             .shell_ready
             .store(scripts.is_empty(), Ordering::Release);
         let mut recent_output = String::new();
-        let mut exit_code = None;
+        let mut exit_reason = None;
 
         let reason = loop {
             tokio::select! {
@@ -640,13 +640,20 @@ impl Job {
                         }
                         let _ = prompter.out.send(Output::Data(data.to_vec()));
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        break match exit_code {
-                            Some(0) | None => String::new(),
-                            Some(code) => trf!("远端 shell 已退出，退出码 {code}", code = code),
-                        };
+                    Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                        exit_reason = Some(if code == 0 {
+                            String::new()
+                        } else {
+                            trf!("远端 shell 已退出，退出码 {code}", code = code)
+                        });
                     }
+                    Some(ChannelMsg::ExitSignal { .. }) => {
+                        exit_reason = Some(tr("远端 shell 因信号终止"));
+                    }
+                    // EOF 只结束远端输出，退出状态可能在 EOF 之后到达。
+                    // 显式关闭通道的服务端可以省略退出码，连接中断则应保留错误。
+                    Some(ChannelMsg::Close) => break exit_reason.unwrap_or_default(),
+                    None => break exit_reason.unwrap_or_else(|| tr("连接已断开")),
                     Some(_) => {}
                 },
             }
