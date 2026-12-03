@@ -19,9 +19,11 @@ class FakeApi extends Fake implements RustLibApi {
   final uploads = <(String, String)>[];
   final downloads = <(String, String)>[];
   final download = StreamController<SftpProgress>();
+  final closed = <int>[];
+  Completer<int>? opening;
 
   @override
-  Future<int> crateApiSftpSftpOpen({required int termId}) async => 7;
+  Future<int> crateApiSftpSftpOpen({required int termId}) => opening?.future ?? Future.value(7);
 
   @override
   Future<String> crateApiSftpSftpHome({required int id}) async => '/home/me';
@@ -49,7 +51,7 @@ class FakeApi extends Fake implements RustLibApi {
   }
 
   @override
-  Future<void> crateApiSftpSftpClose({required int id}) async {}
+  Future<void> crateApiSftpSftpClose({required int id}) async => closed.add(id);
 
   @override
   String crateApiSettingsColorSchemes() => '[]';
@@ -116,5 +118,46 @@ void main() {
     await tester.pumpAndSettle();
     // 上传完成后会刷新一次当前目录
     expect(api.listed, ['/home/me', '/home/me', '/home/me/logs', '/home/me']);
+  });
+
+  testWidgets('通过 SFTP 标题栏关闭窗格会释放正在打开的文件连接', (tester) async {
+    final app = AppState(config: {'hotkeys': <String, dynamic>{}, 'application': {'englishInputOnActivate': true}});
+    final session = TerminalSession(profile: {'id': 's', 'name': 'web', 'type': 'ssh', 'options': <String, dynamic>{}});
+    final opening = Completer<int>();
+    api.opening = opening;
+    addTearDown(() => api.opening = null);
+    var visible = true;
+
+    await tester.pumpWidget(AppScope(
+      state: app,
+      child: AppTheme(
+        colors: AppColors.dark,
+        child: MaterialApp(
+          home: Scaffold(body: StatefulBuilder(builder: (context, setState) {
+            if (!visible) return const SizedBox.shrink();
+            return SftpPanel(
+              session: session,
+              onClose: () {},
+              paneCloseButton: IconButton(
+                tooltip: '关闭窗格',
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() => visible = false),
+              ),
+            );
+          })),
+        ),
+      ),
+    ));
+    expect(find.byTooltip('关闭 SFTP 文件面板'), findsOneWidget);
+    expect(find.byTooltip('关闭窗格'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭窗格'));
+    await tester.pump();
+    expect(find.byType(SftpPanel), findsNothing);
+    opening.complete(8);
+    await tester.pumpAndSettle();
+    expect(api.closed, contains(8));
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    app.dispose();
   });
 }

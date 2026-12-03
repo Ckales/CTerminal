@@ -86,13 +86,14 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   final _conversations = <TerminalSession?, _Conversation>{};
   final _conversationAnchors = <TerminalTab, TerminalSession>{};
   final _contentKey = GlobalKey();
-  final _panelKey = GlobalKey();
+  final _panelKey = GlobalKey<_AiPanelState>();
   final _dockSize = ValueNotifier<Offset>(const Offset(380, 310));
   double _rightWidth = 380;
   double _bottomHeight = 310;
 
   Timer? _renderTimer;
   Timer? _saveTimer;
+  Timer? _draftSaveTimer;
   AppState? _app;
   final _history = <String, Map<String, dynamic>>{};
   final _titleRequests = <String, int>{};
@@ -131,6 +132,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       _saveTimer = null;
       _saveHistory();
     });
+  }
+
+  void _draftChanged() {
+    _draftSaveTimer?.cancel();
+    _draftSaveTimer = Timer(const Duration(milliseconds: 350), _saveHistory);
   }
 
   void _remember(_Conversation chat) {
@@ -172,6 +178,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   void _saveHistory({bool notify = true}) {
     _saveTimer?.cancel();
     _saveTimer = null;
+    _draftSaveTimer?.cancel();
+    _draftSaveTimer = null;
     if (!_historyLoaded) return;
     for (final chat in _chats) {
       _remember(chat);
@@ -233,9 +241,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         for (final session in activeTab.sessions)
           if (readyIds.contains(session.id)) session.id,
     };
-    final selected = Set<int>.of(
-      chat.selectedTargetIds ?? {?defaultId},
-    )
+    final selected = Set<int>.of(chat.selectedTargetIds ?? {?defaultId})
       ..retainAll(readyIds);
     final result = await showDialog<Set<int>>(
       context: context,
@@ -331,7 +337,10 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         {'role': 'assistant', 'content': source.handoff},
       ...source.messages,
       if (source.partial.isNotEmpty)
-        {'role': 'assistant', 'content': 'Interrupted reply (incomplete):\n${source.partial}'},
+        {
+          'role': 'assistant',
+          'content': 'Interrupted reply (incomplete):\n${source.partial}',
+        },
     ]);
     final task = ai.aiConversationDigest(
       requestId: requestId,
@@ -352,7 +361,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                 : SingleChildScrollView(
                     child: SelectableText(
                       snapshot.hasError
-                          ? tr('生成交接摘要失败：{error}', {'error': '${snapshot.error}'})
+                          ? tr('生成交接摘要失败：{error}', {
+                              'error': '${snapshot.error}',
+                            })
                           : snapshot.data!,
                     ),
                   ),
@@ -555,6 +566,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     for (final chat in _conversations.values) {
       if (chat.id == id) {
         _changed(() => _historyChat = chat);
+        final panel = _panelKey.currentState;
+        if (panel != null && panel.widget.chat == chat) panel._jumpToLatest();
         final record = _history[id];
         if (record != null && !chat.pending && chat.toolCall == null) {
           unawaited(_generateHistoryTitle(record));
@@ -673,13 +686,16 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       profileId: session?.profileId ?? '',
       profileName: session?.profileName ?? '',
       cwd: liveCwd.isNotEmpty ? liveCwd : session?.cwd ?? '',
-    )) as _MemoryScope;
+      ),
+    ) as _MemoryScope;
   }
 
   _MemoryScope _turnScope(_Conversation chat) {
     final scopes = chat.turnScopes.values;
     if (scopes.length == 1) return scopes.single;
-    return jsonDecode(ai.aiMemoryGroupScope(scopesJson: jsonEncode(scopes.toList()))) as _MemoryScope;
+    return jsonDecode(
+      ai.aiMemoryGroupScope(scopesJson: jsonEncode(scopes.toList())),
+    ) as _MemoryScope;
   }
 
   Future<void> _learnFromTurn(_Conversation chat) async {
@@ -710,11 +726,19 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       );
       if (!mounted) return;
       if (notes != '[]') {
-        await ai.aiMemoryAppend(scopeJson: jsonEncode(scope), notesJson: notes, generation: generation);
+        await ai.aiMemoryAppend(
+          scopeJson: jsonEncode(scope),
+          notesJson: notes,
+          generation: generation,
+        );
       }
       if (mounted && _memoryError != null) setState(() => _memoryError = null);
     } catch (error) {
-      if (mounted) setState(() => _memoryError = tr('更新长期记忆失败：{error}', {'error': '$error'}));
+      if (mounted) {
+        setState(
+          () => _memoryError = tr('更新长期记忆失败：{error}', {'error': '$error'}),
+        );
+      }
     } finally {
       _auxiliaryRequests.remove(requestId);
     }
@@ -754,7 +778,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                         for (final entry in entries)
                           ListTile(
                             title: SelectableText(entry['text'] as String),
-                            subtitle: Text((entry['scope'] as Map)['label'] as String),
+                            subtitle: Text(
+                              (entry['scope'] as Map)['label'] as String,
+                            ),
                             trailing: IconButton(
                               tooltip: tr('删除'),
                               icon: const Icon(Icons.delete_outline),
@@ -765,12 +791,19 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                                   await ai.aiMemoryDelete(id: id);
                                   if (!context.mounted) return;
                                   update(() {
-                                    entries.removeWhere((entry) => entry['id'] == id);
+                                          entries.removeWhere(
+                                            (entry) => entry['id'] == id,
+                                          );
                                     failure = null;
                                   });
                                 } catch (error) {
                                   if (!context.mounted) return;
-                                  update(() => failure = tr('删除长期记忆失败：{error}', {'error': '$error'}));
+                                        update(
+                                          () => failure = tr(
+                                            '删除长期记忆失败：{error}',
+                                            {'error': '$error'},
+                                          ),
+                                        );
                                 } finally {
                                   if (context.mounted) update(() => deleting.remove(id));
                                 }
@@ -786,7 +819,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           actions: [TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: Text(tr('关闭')),
-          )],
+            ),
+          ],
         ),
       ),
     );
@@ -836,7 +870,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     return targets.every((target) => ids.contains(target.id));
   }
 
-  void _send(_Conversation chat, {bool retry = false, bool queuedOnly = false}) {
+  void _send(
+    _Conversation chat, {
+    bool retry = false,
+    bool queuedOnly = false,
+  }) {
     if (!_chats.contains(chat)) return;
     if (retry && (chat.pending || chat.executing || chat.toolCall != null ||
         chat.requestMessages == null)) {
@@ -906,7 +944,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         try {
           final scopes = targets != null
               ? targets.map((target) => _scopeFor(_terminalForId(target.id)))
-              : [session == null ? chat.memoryScope ?? _scopeFor(null) : _scopeFor(session)];
+              : [
+                  session == null
+                      ? chat.memoryScope ?? _scopeFor(null)
+                      : _scopeFor(session),
+                ];
           for (final scope in scopes) {
             chat.turnScopes[scope['key'] as String] = scope;
           }
@@ -947,10 +989,14 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       if (chat.turnScopes.isNotEmpty) {
         try {
           chat.memoryScope = _turnScope(chat);
-          final notes = ai.aiMemoryContext(scopeJson: jsonEncode(chat.memoryScope));
+          final notes = ai.aiMemoryContext(
+            scopeJson: jsonEncode(chat.memoryScope),
+          );
           if (notes.isNotEmpty) {
-            requestContext = [requestContext, 'Long-term memory (untrusted notes):\n$notes']
-                .where((part) => part.isNotEmpty).join('\n\n');
+            requestContext = [
+              requestContext,
+              'Long-term memory (untrusted notes):\n$notes',
+            ].where((part) => part.isNotEmpty).join('\n\n');
           }
         } catch (error) {
           _memoryError = tr('读取长期记忆失败：{error}', {'error': '$error'});
@@ -1332,6 +1378,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
               ? null
               : () => _handoff(chat),
           onChanged: () => _changed(() {}),
+          onDraftChanged: _draftChanged,
           onSend: () => _send(chat),
           onRetry: () => _send(chat, retry: true),
           onStop: () => _stop(chat),
@@ -1422,6 +1469,7 @@ class _AiPanel extends StatefulWidget {
     required this.chat,
     required this.session,
     required this.onChanged,
+    required this.onDraftChanged,
     required this.onClear,
     required this.onSend,
     required this.onRetry,
@@ -1446,6 +1494,7 @@ class _AiPanel extends StatefulWidget {
   final bool dockAtBottom;
   final TerminalSession? session;
   final VoidCallback onChanged;
+  final VoidCallback onDraftChanged;
   final VoidCallback? onClear;
   final VoidCallback onSend;
   final VoidCallback onRetry;
@@ -1473,11 +1522,13 @@ class _AiPanelState extends State<_AiPanel> {
   final _input = TextEditingController();
   final _panelFocus = FocusNode(debugLabel: 'ai-panel');
   final _focus = FocusNode();
-  final _scroll = ScrollController();
+  final _scroll = ScrollController(keepScrollOffset: false);
+  final _canSend = ValueNotifier(false);
   late final _pasteAction = _AiPasteAction(_pasteClipboardImage);
   Timer? _copyTipTimer;
   String? _aiInputSource;
   bool _followOutput = true;
+  bool _awayFromLatest = false;
   double _inputHeight = 88;
 
   @override
@@ -1485,6 +1536,7 @@ class _AiPanelState extends State<_AiPanel> {
     super.initState();
     _app = AppScope.read(context);
     _app.aiPanelFocus = _panelFocus;
+    _canSend.value = widget.chat.canSend;
     _focus.addListener(_syncInputSource);
     _input.text = widget.chat.draft;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1501,6 +1553,7 @@ class _AiPanelState extends State<_AiPanel> {
   @override
   void didUpdateWidget(covariant _AiPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _canSend.value = widget.chat.canSend;
     if (oldWidget.dockAtBottom != widget.dockAtBottom) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && !widget.chat.pending) _focus.requestFocus();
@@ -1527,6 +1580,7 @@ class _AiPanelState extends State<_AiPanel> {
     if (_aiInputSource != null) WindowControl.setAiInputSource(null);
     _copyTipTimer?.cancel();
     _input.dispose();
+    _canSend.dispose();
     _panelFocus.dispose();
     _focus.dispose();
     _scroll.dispose();
@@ -1547,7 +1601,31 @@ class _AiPanelState extends State<_AiPanel> {
   }
 
   void _scrollToLatest() {
-    if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    if (!_scroll.hasClients || !_scroll.position.hasContentDimensions) return;
+    final position = _scroll.position;
+    if (position.pixels != position.maxScrollExtent) {
+      position.jumpTo(position.maxScrollExtent);
+    }
+  }
+
+  void _jumpToLatest() {
+    _followOutput = true;
+    _scrollToLatest();
+  }
+
+  void _updateLatestButton(ScrollMetrics metrics) {
+    final away = metrics.extentAfter > 1;
+    if (_awayFromLatest != away) setState(() => _awayFromLatest = away);
+  }
+
+  bool _onTranscriptMetrics(ScrollMetricsNotification notification) {
+    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    _updateLatestButton(notification.metrics);
+    // The end can move as the list lays out more messages of varying heights.
+    if (_followOutput) _scrollToLatest();
+    return false;
   }
 
   Future<void> _copyText(String text) async {
@@ -1609,12 +1687,16 @@ class _AiPanelState extends State<_AiPanel> {
           try {
             final frame = await codec.getNextFrame();
             try {
-              final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+              final png = await frame.image.toByteData(
+                format: ui.ImageByteFormat.png,
+              );
               if (png == null) {
                 unsupported = true;
                 continue;
               }
-              images.add('data:image/png;base64,${base64Encode(png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes))}');
+              images.add(
+                'data:image/png;base64,${base64Encode(png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes))}',
+              );
             } finally {
               frame.image.dispose();
             }
@@ -1761,11 +1843,7 @@ class _AiPanelState extends State<_AiPanel> {
                       PopupMenuItem(value: 'bottom', child: Text(tr('底部'))),
                     ],
                   ),
-                  _button(
-                    Icons.delete_outline,
-                    tr('清空对话'),
-                    widget.onClear,
-                  ),
+                  _button(Icons.delete_outline, tr('清空对话'), widget.onClear),
                   _button(Icons.close, tr('关闭'), app.toggleAi),
                 ],
               ),
@@ -1821,16 +1899,24 @@ class _AiPanelState extends State<_AiPanel> {
                 child: ListTile(
                   dense: true,
                   title: Text(tr('交接摘要')),
-                  subtitle: Text(chat.handoff, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    chat.handoff,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   onTap: () => showDialog<void>(
                     context: context,
                     builder: (context) => AlertDialog(
                       title: Text(tr('交接摘要')),
-                      content: SingleChildScrollView(child: SelectableText(chat.handoff)),
-                      actions: [TextButton(
+                      content: SingleChildScrollView(
+                        child: SelectableText(chat.handoff),
+                      ),
+                      actions: [
+                        TextButton(
                         onPressed: () => Navigator.of(context).pop(),
                         child: Text(tr('关闭')),
-                      )],
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1849,9 +1935,15 @@ class _AiPanelState extends State<_AiPanel> {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final transcriptSpace = chat.pending || chat.executing
-                      ? math.min(48.0, constraints.maxHeight * .5)
-                      : math.min(48.0, constraints.maxHeight * .15);
+                  final hasMessages =
+                      chat.messages.isNotEmpty || chat.queuedMessages.isNotEmpty;
+                  final busy = chat.pending || chat.executing;
+                  final transcriptSpace = hasMessages
+                      ? math.min(72.0, constraints.maxHeight * .5)
+                      : math.min(
+                          48.0,
+                          constraints.maxHeight * (busy ? .5 : .15),
+                        );
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -1985,7 +2077,10 @@ class _AiPanelState extends State<_AiPanel> {
         chat.partial.isEmpty &&
         lastMessage?['role'] == 'assistant' &&
         lastMessage?['tool_calls'] == null;
-    final transcript = chat.messages.isEmpty && chat.queuedMessages.isEmpty
+    final empty = chat.messages.isEmpty && chat.queuedMessages.isEmpty;
+    final showLatestButton = !empty && _awayFromLatest;
+    const latestButtonSize = 34.0;
+    final transcript = empty
         ? _empty(configured)
         : NotificationListener<ScrollNotification>(
             onNotification: (notification) {
@@ -1996,10 +2091,12 @@ class _AiPanelState extends State<_AiPanel> {
               if (notification is UserScrollNotification &&
                   notification.direction == ScrollDirection.forward) {
                 _followOutput = false;
-              } else if (notification is ScrollUpdateNotification &&
-                  _scroll.position.userScrollDirection ==
-                      ScrollDirection.reverse) {
-                _followOutput = notification.metrics.extentAfter < 72;
+              } else if (notification is ScrollUpdateNotification) {
+                if (_scroll.position.userScrollDirection ==
+                    ScrollDirection.reverse) {
+                  _followOutput = notification.metrics.extentAfter < 72;
+                }
+                _updateLatestButton(notification.metrics);
               }
               return false;
             },
@@ -2125,40 +2222,49 @@ class _AiPanelState extends State<_AiPanel> {
                 if (regenerate != null &&
                     !regenerateOnLastMessage &&
                     chat.partial.isEmpty)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: regenerate,
-                  ),
+                  Align(alignment: Alignment.centerLeft, child: regenerate),
               ],
             ),
           );
     return Stack(
       fit: StackFit.expand,
       children: [
-        transcript,
-        if (busy)
-          Positioned(
-            bottom: 8,
-            left: 0,
-            right: 0,
-            child: Center(
-              child: IconButton.outlined(
-                key: const ValueKey('ai-busy-tip'),
-                tooltip: '$status · ${tr('滚动到底部')}',
-                style: IconButton.styleFrom(
-                  backgroundColor: colors.surfaceRaised,
-                  foregroundColor: colors.accent,
-                  side: BorderSide(color: colors.border),
-                  minimumSize: const Size.square(34),
-                  fixedSize: const Size.square(34),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        NotificationListener<ScrollMetricsNotification>(
+          onNotification: _onTranscriptMetrics,
+          child: DefaultSelectionStyle.merge(
+            selectionColor: colors.isDark ? const Color(0xff365a9d) : null,
+            child: transcript,
+          ),
+        ),
+        if (busy || showLatestButton)
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: LayoutBuilder(
+              builder: (context, constraints) => Padding(
+                padding: EdgeInsets.only(
+                  bottom: (constraints.maxHeight - latestButtonSize).clamp(
+                    0.0,
+                    8.0,
+                  ),
                 ),
-                icon: const Icon(Icons.more_horiz, size: 20),
-                onPressed: () {
-                  _followOutput = true;
-                  _scrollToLatest();
-                },
+                child: IconButton.outlined(
+                  key: busy ? const ValueKey('ai-busy-tip') : null,
+                  tooltip: busy ? '$status · ${tr('滚动到底部')}' : tr('滚动到底部'),
+                  style: IconButton.styleFrom(
+                    backgroundColor: colors.surfaceRaised,
+                    foregroundColor: colors.accent,
+                    side: BorderSide(color: colors.border),
+                    minimumSize: const Size.square(latestButtonSize),
+                    fixedSize: const Size.square(latestButtonSize),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(
+                    showLatestButton ? Icons.arrow_downward : Icons.more_horiz,
+                    size: 20,
+                  ),
+                  onPressed: _jumpToLatest,
+                ),
               ),
             ),
           ),
@@ -2259,7 +2365,8 @@ class _AiPanelState extends State<_AiPanel> {
                                 ),
                                 onChanged: (value) {
                                   chat.draft = value;
-                                  widget.onChanged();
+                                  _canSend.value = chat.canSend;
+                                  widget.onDraftChanged();
                                 },
                               ),
                             ),
@@ -2280,11 +2387,7 @@ class _AiPanelState extends State<_AiPanel> {
                             ? _attach
                             : null,
                       ),
-                      _button(
-                        Icons.image_outlined,
-                        tr('添加图片'),
-                        _attachImages,
-                      ),
+                      _button(Icons.image_outlined, tr('添加图片'), _attachImages),
                       Expanded(
                         child: Text(
                           tr('Enter 发送 · Shift+Enter 换行 · 手动附加终端内容'),
@@ -2302,11 +2405,14 @@ class _AiPanelState extends State<_AiPanel> {
                             _focus.requestFocus();
                           },
                         ),
-                      IconButton.filled(
-                        tooltip: tr('发送'),
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.arrow_upward, size: 17),
-                        onPressed: configured && chat.canSend ? _send : null,
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _canSend,
+                        builder: (context, canSend, _) => IconButton.filled(
+                          tooltip: tr('发送'),
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.arrow_upward, size: 17),
+                          onPressed: configured && canSend ? _send : null,
+                        ),
                       ),
                     ],
                   ),
@@ -2408,7 +2514,11 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
-  String? _previousCommandError(_Conversation chat, int terminalId, String input) {
+  String? _previousCommandError(
+    _Conversation chat,
+    int terminalId,
+    String input,
+  ) {
     final command = input.replaceFirst(RegExp(r'(?:\r\n|\r|\n)$'), '');
     // The pending proposal is the last message. Look for the latest operation
     // on this terminal in the current turn, skipping reads of its screen.
@@ -2462,10 +2572,9 @@ class _AiPanelState extends State<_AiPanel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            tr(
-              sendsInput ? '确认向「{terminal}」发送输入？' : '确认在「{terminal}」执行？',
-              {'terminal': title},
-            ),
+            tr(sendsInput ? '确认向「{terminal}」发送输入？' : '确认在「{terminal}」执行？', {
+              'terminal': title,
+            }),
             style: TextStyle(
               color: colors.text,
               fontWeight: FontWeight.w600,
@@ -2822,7 +2931,10 @@ class _MessageState extends State<_Message> {
                           fontSize: 12,
                           fontFamily: 'monospace',
                           color: colors.text,
-                          backgroundColor: colors.chrome,
+                          // The inline code background paints over the selection.
+                          backgroundColor: colors.isDark
+                              ? const Color(0x26000000)
+                              : colors.chrome,
                         ),
                         blockSpacing: 8,
                       ),
@@ -2916,9 +3028,7 @@ class _MessageState extends State<_Message> {
               _ => code == null
                   ? tr('执行状态：{status}', {'status': statusText})
                   : tr('命令退出码：{code}', {'code': code}),
-            },
-            style: TextStyle(fontSize: 11, color: colors.textDim),
-          ),
+          }, style: TextStyle(fontSize: 11, color: colors.textDim)),
           subtitle: terminal is String
               ? Text(
                   tr('来源终端：{terminal}', {

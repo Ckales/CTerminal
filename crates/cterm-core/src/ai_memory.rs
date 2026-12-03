@@ -1,7 +1,9 @@
 //! Durable, explicitly managed AI notes, isolated by a stable project/profile scope.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -107,30 +109,55 @@ pub fn scope(profile_type: &str, profile_id: &str, profile_name: &str, cwd: &str
 
 /// Combine the scopes touched by a multi-terminal turn into an isolated scope.
 pub fn group_scope(mut scopes: Vec<Scope>) -> Scope {
+    if scopes.is_empty() {
+        return scope("", "", "", "");
+    }
     scopes.sort_by(|left, right| left.key.cmp(&right.key));
     scopes.dedup_by(|left, right| left.key == right.key);
-    match scopes.len() {
-        0 => Scope {
-            key: "standalone".into(),
-            label: "独立对话".into(),
-        },
-        1 => scopes.pop().unwrap(),
-        _ => {
-            let keys: Vec<&str> = scopes.iter().map(|scope| scope.key.as_str()).collect();
-            // JSON array encoding is unambiguous, including when keys contain
-            // separators or the reserved `group:` prefix.
-            let encoded =
-                serde_json::to_string(&keys).expect("string array serialization cannot fail");
-            Scope {
-                key: format!("group:{encoded}"),
-                label: scopes
-                    .iter()
-                    .map(|scope| scope.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" + "),
+    let key = combined_scope_key(scopes.iter().map(|scope| scope.key.as_str()));
+    if let Some(index) = scopes.iter().position(|scope| scope.key == key) {
+        return scopes.swap_remove(index);
+    }
+    Scope {
+        key,
+        label: scopes
+            .iter()
+            .map(|scope| scope.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" + "),
+    }
+}
+
+fn combined_scope_key<'a>(keys: impl Iterator<Item = &'a str>) -> String {
+    let mut pending: Vec<_> = keys.map(Cow::Borrowed).collect();
+    let mut members = Vec::new();
+    while let Some(key) = pending.pop() {
+        let children = key
+            .strip_prefix("group:")
+            .and_then(|encoded| serde_json::from_str::<Vec<String>>(encoded).ok());
+        match children {
+            Some(children) if !children.is_empty() && children.iter().all(|key| !key.is_empty()) => {
+                pending.extend(children.into_iter().map(Cow::Owned));
             }
+            _ => members.push(key),
         }
     }
+    members.sort_unstable();
+    members.dedup();
+    if members.len() == 1 {
+        return members.pop().unwrap().into_owned();
+    }
+    let encoded = serde_json::to_string(&members).expect("string array serialization cannot fail");
+    format!("group:{encoded}")
+}
+
+/// Recover the exact set of member scopes from keys written by older versions.
+pub(crate) fn normalized_scope_key(key: &str) -> Option<String> {
+    if !key.starts_with("group:") {
+        return None;
+    }
+    let normalized = combined_scope_key(std::iter::once(key));
+    (normalized != key).then_some(normalized)
 }
 
 fn canonical_directory(cwd: &str) -> PathBuf {
@@ -220,10 +247,12 @@ fn normalize_text(text: &str) -> String {
 }
 
 fn context_from(store: &Store, scope: &Scope) -> Result<String, String> {
+    let normalized = normalized_scope_key(&scope.key);
+    let key = normalized.as_deref().unwrap_or(&scope.key);
     let matching: Vec<&str> = store
         .entries
         .iter()
-        .filter(|entry| entry.scope.key == scope.key)
+        .filter(|entry| entry.scope.key == key)
         .map(|entry| entry.text.as_str())
         .collect();
     if matching.is_empty() {
@@ -253,13 +282,16 @@ fn context_from(store: &Store, scope: &Scope) -> Result<String, String> {
 
 fn append_to(
     store: &mut Store,
-    scope: Scope,
+    mut scope: Scope,
     notes: Vec<String>,
     generation: u64,
 ) -> Result<bool, String> {
     if store.generation != generation {
         // A deletion may have removed a note the in-flight request would reintroduce.
         return Ok(false);
+    }
+    if let Some(key) = normalized_scope_key(&scope.key) {
+        scope.key = key;
     }
     let mut known: std::collections::HashSet<String> = store
         .entries
@@ -327,17 +359,27 @@ fn with_lock<T>(dir: &Path, action: impl FnOnce() -> Result<T, String>) -> Resul
 }
 
 fn load_from(path: &Path) -> Result<Store, String> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
+    let json = match fs::read_to_string(path) {
+        Ok(json) => json,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
         Err(err) => return Err(format!("读取 AI memory 失败：{err}")),
     };
-    let mut json = String::new();
-    file.read_to_string(&mut json)
-        .map_err(|err| format!("读取 AI memory 失败：{err}"))?;
-    let store: Store =
+    let mut store: Store =
         serde_json::from_str(&json).map_err(|err| format!("AI memory JSON 格式错误：{err}"))?;
     validate_store(&store)?;
+    let mut replacements = HashMap::<String, String>::new();
+    for entry in &mut store.entries {
+        if let Some(replacement) = replacements.get(&entry.scope.key) {
+            entry.scope.key = replacement.clone();
+        } else if let Some(key) = normalized_scope_key(&entry.scope.key) {
+            replacements.insert(std::mem::replace(&mut entry.scope.key, key.clone()), key);
+        }
+    }
+    if !replacements.is_empty() {
+        // Under the store lock, persist the repair when possible. A failed
+        // rewrite leaves the old file intact and should not hide valid notes.
+        let _ = save_to(path, &store);
+    }
     Ok(store)
 }
 
@@ -440,6 +482,60 @@ mod tests {
         assert_ne!(first.key, a.key);
         assert_ne!(first.key, b.key);
         assert!(first.key.starts_with("group:["));
+    }
+
+    #[test]
+    fn regrouping_existing_scope_is_stable_and_only_adds_new_members() {
+        let a = test_scope("local:a", "A");
+        let b = test_scope("profile:ssh:b", "B");
+        let c = test_scope("profile:ssh:c", "C");
+        let group = group_scope(vec![a.clone(), b.clone()]);
+        for _ in 0..5 {
+            assert_eq!(group_scope(vec![group.clone(), b.clone()]), group);
+        }
+        assert_eq!(
+            group_scope(vec![group, b.clone(), c.clone()]).key,
+            group_scope(vec![a, b, c]).key
+        );
+    }
+
+    #[test]
+    fn loading_legacy_notes_repairs_nested_keys_without_changing_notes() {
+        let dir = temp_dir("legacy-keys");
+        let path = dir.join(FILE_NAME);
+        let a = test_scope("local:a", "A");
+        let b = test_scope("profile:ssh:b", "B");
+        let group = group_scope(vec![a.clone(), b.clone()]);
+        let nested = format!(
+            "group:{}",
+            serde_json::json!([group.key, b.key, group.key])
+        );
+        let store = Store {
+            generation: 7,
+            entries: vec![
+                Entry {
+                    id: "other".into(),
+                    scope: a.clone(),
+                    text: "one terminal only".into(),
+                },
+                Entry {
+                    id: "legacy".into(),
+                    scope: test_scope(&nested, "Original label"),
+                    text: "group note".into(),
+                },
+            ],
+        };
+        save_to(&path, &store).unwrap();
+
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.generation, 7);
+        assert_eq!(loaded.entries[1].id, "legacy");
+        assert_eq!(loaded.entries[1].scope.label, "Original label");
+        assert_eq!(context_from(&loaded, &group).unwrap(), r#"["group note"]"#);
+        assert_eq!(context_from(&loaded, &a).unwrap(), r#"["one terminal only"]"#);
+        let persisted: Store = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.entries[1].scope.key, group.key);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

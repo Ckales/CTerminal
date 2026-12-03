@@ -37,6 +37,24 @@ class SplitView extends StatelessWidget {
         : colors.chrome;
     final app = AppScope.of(context);
     final ssh = session.profileType == 'ssh' && session.started && !session.exited;
+    final showSftpPanel = session.sftpVisible && session.started;
+    final closeButton = multiple
+        ? IconButton(
+            tooltip: tr('关闭窗格'),
+            icon: const Icon(Icons.close, size: 14),
+            style: IconButton.styleFrom(
+              minimumSize: Size.zero,
+              fixedSize: const Size.square(24),
+              padding: EdgeInsets.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              backgroundColor: colors.surfaceRaised.withValues(alpha: 0.8),
+              foregroundColor: colors.textDim,
+              side: BorderSide(color: colors.border),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+            ),
+            onPressed: () => app.closePane(tab, session),
+          )
+        : null;
     final child = Container(
       key: ObjectKey(session),
       decoration: BoxDecoration(
@@ -44,16 +62,20 @@ class SplitView extends StatelessWidget {
       ),
       child: LayoutBuilder(builder: (context, constraints) => Stack(children: [
         Positioned.fill(child: TerminalView(session: session, tab: tab, active: visible && focused)),
-        if (ssh && !session.sftpVisible)
+        if (!showSftpPanel && (ssh || closeButton != null))
           Positioned(
             top: 6,
             right: 14,
-            child: SftpButton(onTap: () {
-              app.focusPane(tab, session);
-              app.runAction('open-sftp');
-            }),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (ssh) SftpButton(onTap: () {
+                app.focusPane(tab, session);
+                app.runAction('open-sftp');
+              }),
+              if (ssh && closeButton != null) const SizedBox(width: 6),
+              ?closeButton,
+            ]),
           ),
-        if (session.sftpVisible && session.started)
+        if (showSftpPanel)
           Positioned(
             top: 0,
             right: 0,
@@ -62,6 +84,7 @@ class SplitView extends StatelessWidget {
             child: SftpPanel(
               key: ObjectKey(session),
               session: session,
+              paneCloseButton: closeButton,
               onClose: () {
                 app.focusPane(tab, session);
                 app.runAction('open-sftp');

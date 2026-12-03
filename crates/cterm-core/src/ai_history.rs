@@ -191,7 +191,7 @@ pub fn resume(messages_json: &str) -> Result<String, String> {
     serde_json::to_string(&resumed).map_err(|err| err.to_string())
 }
 
-fn load_from(path: &Path) -> Result<String, String> {
+fn read_from(path: &Path) -> Result<String, String> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.len() > MAX_FILE_BYTES as u64 => {
             return Err(format!("AI 历史超过大小上限（{MAX_FILE_BYTES} 字节）"));
@@ -200,12 +200,29 @@ fn load_from(path: &Path) -> Result<String, String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok("[]".into()),
         Err(err) => return Err(format!("读取 AI 历史失败：{err}")),
     }
-    let json = match fs::read_to_string(path) {
-        Ok(json) => json,
-        Err(err) => return Err(format!("读取 AI 历史失败：{err}")),
-    };
-    validate(&json)?;
-    Ok(json)
+    fs::read_to_string(path).map_err(|err| format!("读取 AI 历史失败：{err}"))
+}
+
+fn load_from(path: &Path) -> Result<String, String> {
+    let json = read_from(path)?;
+    let mut records = validate(&json)?;
+    let mut repaired = false;
+    for record in &mut records {
+        if let Some(key) = record
+            .get_mut("memoryScope")
+            .and_then(|scope| scope.get_mut("key"))
+        {
+            if let Some(normalized) = key.as_str().and_then(crate::ai_memory::normalized_scope_key) {
+                *key = Value::String(normalized);
+                repaired = true;
+            }
+        }
+    }
+    if repaired {
+        serde_json::to_string(&records).map_err(|err| err.to_string())
+    } else {
+        Ok(json)
+    }
 }
 
 fn save_to(path: &Path, json: &str) -> Result<(), String> {
@@ -213,7 +230,7 @@ fn save_to(path: &Path, json: &str) -> Result<(), String> {
 
     // A failed load must not turn into a silent reset on the next save.
     if path.exists() {
-        load_from(path)?;
+        validate(&read_from(path)?)?;
     }
 
     if let Some(dir) = path.parent() {
@@ -224,15 +241,15 @@ fn save_to(path: &Path, json: &str) -> Result<(), String> {
     fs::rename(&temp, path).map_err(|err| format!("保存 AI 历史失败：{err}"))
 }
 
-fn validate(json: &str) -> Result<(), String> {
+fn validate(json: &str) -> Result<Vec<Value>, String> {
     if json.len() > MAX_FILE_BYTES {
         return Err(format!("AI 历史超过大小上限（{MAX_FILE_BYTES} 字节）"));
     }
     let value: Value =
         serde_json::from_str(json).map_err(|err| format!("AI 历史 JSON 格式错误：{err}"))?;
-    let records = value
-        .as_array()
-        .ok_or_else(|| "AI 历史必须是 JSON 数组".to_string())?;
+    let Value::Array(records) = value else {
+        return Err("AI 历史必须是 JSON 数组".into());
+    };
     let mut ids = std::collections::HashSet::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
         let error = |message: &str| format!("AI 历史第 {} 条对话{message}", index + 1);
@@ -294,7 +311,7 @@ fn validate(json: &str) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(records)
 }
 
 fn validate_messages(messages: &[Value]) -> Result<(), String> {
@@ -407,6 +424,29 @@ mod tests {
         assert_eq!(loaded[0]["messages"][1]["tool_calls"][0]["id"], "call-1");
         assert_eq!(loaded[0]["uiLabel"], "kept");
         assert!(!path.with_extension("json.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_group_keys_are_compacted_when_restoring_history() {
+        let dir = temp_dir("legacy-scope");
+        let path = dir.join(FILE_NAME);
+        let flat = r#"group:["local:a","profile:ssh:b"]"#;
+        let mut nested = flat.to_owned();
+        for _ in 0..8 {
+            nested = format!("group:{}", json!([nested, "profile:ssh:b"]));
+        }
+        let mut history: Value = serde_json::from_str(&valid_history()).unwrap();
+        history[0]["memoryScope"] = json!({"key": nested, "label": "A + B"});
+        let old_json = history.to_string();
+        fs::write(&path, &old_json).unwrap();
+
+        let restored = load_from(&path).unwrap();
+        history[0]["memoryScope"]["key"] = json!(flat);
+        assert_eq!(serde_json::from_str::<Value>(&restored).unwrap(), history);
+        assert_eq!(fs::read_to_string(&path).unwrap(), old_json);
+        save_to(&path, &restored).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), restored);
         fs::remove_dir_all(dir).unwrap();
     }
 

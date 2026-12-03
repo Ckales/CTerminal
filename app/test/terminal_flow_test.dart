@@ -537,6 +537,40 @@ void main() {
       app.dispose();
     });
 
+    testWidgets('分屏关闭按钮只关闭对应的终端窗格', (tester) async {
+      final app = await boot(tester);
+      try {
+        await app.split(SplitSide.bottom);
+        await app.split(SplitSide.bottom);
+        await tester.pump();
+
+        final tab = app.activeTab as TerminalTab;
+        final [first, middle, last] = tab.sessions;
+        final close = find.byTooltip(tr('关闭窗格'));
+        expect(close, findsNWidgets(3));
+        expect(tab.focused, same(last));
+
+        await tester.tap(close.at(1));
+        await tester.pump();
+        expect(app.activeTab, same(tab));
+        expect(tab.sessions, [first, last]);
+        expect(tab.focused, same(last));
+
+        app.runAction('pane-maximize');
+        await tester.pump();
+        expect(tab.maximized, same(last));
+        await tester.tap(close);
+        await tester.pump();
+        expect(tab.sessions, [first]);
+        expect(tab.maximized, isNull);
+        expect(tab.focused, same(first));
+        expect(close, findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      }
+    });
+
     testWidgets('快捷键：新建标签、拆分、切换、关闭、重新打开', (tester) async {
       final app = await boot(tester);
       expect(app.tabs.length, 1);

@@ -268,6 +268,7 @@ const _english = <String, String>{
   '聚焦下一个窗格': 'Focus next pane',
   '最大化窗格': 'Maximize pane',
   '关闭窗格': 'Close pane',
+  '关闭 SFTP 文件面板': 'Close SFTP file panel',
   '增加窗格高度': 'Increase pane height',
   '减小窗格高度': 'Decrease pane height',
   '增加窗格宽度': 'Increase pane width',

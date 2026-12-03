@@ -71,10 +71,11 @@ class _Transfer {
 }
 
 class SftpPanel extends StatefulWidget {
-  const SftpPanel({super.key, required this.session, required this.onClose});
+  const SftpPanel({super.key, required this.session, required this.onClose, this.paneCloseButton});
 
   final TerminalSession session;
   final VoidCallback onClose;
+  final Widget? paneCloseButton;
 
   @override
   State<SftpPanel> createState() => _SftpPanelState();
@@ -130,9 +131,13 @@ class _SftpPanelState extends State<SftpPanel> {
     });
     try {
       final id = await rust.sftpOpen(termId: widget.session.id);
+      if (!mounted) {
+        rust.sftpClose(id: id);
+        return;
+      }
       _sftp = id;
       final home = await rust.sftpHome(id: id);
-      await _open(home);
+      if (mounted) await _open(home);
     } catch (error) {
       if (mounted) {
         setState(() {
@@ -314,7 +319,8 @@ class _SftpPanelState extends State<SftpPanel> {
                       if (name == null || name.trim().isEmpty) return;
                       await _run((id) => rust.sftpMkdir(id: id, path: remoteJoin(_path, name.trim())));
                     }),
-              tool(Icons.close, '关闭', widget.onClose),
+              tool(widget.paneCloseButton == null ? Icons.close : Icons.chevron_right, '关闭 SFTP 文件面板', widget.onClose),
+              ?widget.paneCloseButton,
             ]),
           ),
           if (_loading) const LinearProgressIndicator(minHeight: 2),

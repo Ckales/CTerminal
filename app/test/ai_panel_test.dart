@@ -22,9 +22,11 @@ import 'package:flutter/gestures.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 class _FakeApi extends Fake implements RustLibApi {
   String history = '[]';
+  int historySaveCount = 0;
   String memory = '{"generation":0,"entries":[]}';
   int nextMemoryId = 1;
   bool failHistoryLoad = false;
@@ -67,8 +69,11 @@ class _FakeApi extends Fake implements RustLibApi {
   String crateApiAiAiMemoryContext({required String scopeJson}) {
     final requestedScope = jsonDecode(scopeJson) as Map<String, dynamic>;
     final entries = (jsonDecode(memory)['entries'] as List)
-        .where((entry) =>
-            ((entry as Map)['scope'] as Map?)?['key'] == requestedScope['key'])
+        .where(
+          (entry) =>
+              ((entry as Map)['scope'] as Map?)?['key'] ==
+              requestedScope['key'],
+        )
         .map((entry) => (entry as Map)['text'] as String)
         .toList();
     return entries.isEmpty ? '' : jsonEncode(entries);
@@ -89,7 +94,9 @@ class _FakeApi extends Fake implements RustLibApi {
     final scope = jsonDecode(scopeJson) as Map<String, dynamic>;
     final notes = jsonDecode(notesJson) as List;
     final entries = List<Map<String, dynamic>>.from(
-      (data['entries'] as List).map((entry) => Map<String, dynamic>.from(entry as Map)),
+      (data['entries'] as List).map(
+        (entry) => Map<String, dynamic>.from(entry as Map),
+      ),
     );
     for (final note in notes) {
       final text = note is String ? note : (note as Map)['text'] as String?;
@@ -110,7 +117,10 @@ class _FakeApi extends Fake implements RustLibApi {
     final entries = (data['entries'] as List)
         .where((entry) => (entry as Map)['id'] != id)
         .toList();
-    memory = jsonEncode({'generation': (data['generation'] as int) + 1, 'entries': entries});
+    memory = jsonEncode({
+      'generation': (data['generation'] as int) + 1,
+      'entries': entries,
+    });
   }
 
   @override
@@ -136,6 +146,7 @@ class _FakeApi extends Fake implements RustLibApi {
 
   @override
   void crateApiAiAiHistorySave({required String json}) {
+    historySaveCount++;
     history = json;
   }
 
@@ -407,11 +418,8 @@ void _emitToolCall(
   Map<String, dynamic>? toolArguments,
 }) {
   final arguments = <String, dynamic>{
-    ...toolArguments ?? {
-      'command': command,
-      'description': '查看当前目录',
-      'effect': effect,
-    },
+    ...toolArguments ??
+        {'command': command, 'description': '查看当前目录', 'effect': effect},
   };
   if (terminalId != null) arguments['terminal_id'] = terminalId;
   events.add(
@@ -443,6 +451,7 @@ void main() {
 
   setUp(() {
     api.history = '[]';
+    api.historySaveCount = 0;
     api.memory = '{"generation":0,"entries":[]}';
     api.nextMemoryId = 1;
     api.memoryAppends.clear();
@@ -499,9 +508,7 @@ void main() {
           colors: AppColors.dark,
           child: MaterialApp(
             theme: materialTheme(AppColors.dark),
-            home: Scaffold(
-              body: AiWorkspace(child: child),
-            ),
+            home: Scaffold(body: AiWorkspace(child: child)),
           ),
         ),
       ),
@@ -650,6 +657,46 @@ void main() {
       contains(equals({'role': 'assistant', 'content': answer})),
     );
     reopened.dispose();
+  });
+
+  testWidgets('输入时不重建 transcript，草稿在最后输入后 350ms 保存', (tester) async {
+    final app = await mountWorkspace(tester);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'question');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    api.chats.single.events
+      ..add(const ai.AiChatEvent(kind: 'delta', text: 'answer'))
+      ..add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    api.historySaveCount = 0;
+
+    final markdownFinder = find.byType(MarkdownBody);
+    expect(markdownFinder, findsWidgets);
+    final transcriptBefore = tester.widget<MarkdownBody>(markdownFinder.first);
+
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'd');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'draft');
+    await tester.pump();
+    expect(api.historySaveCount, 0);
+    expect(
+      identical(
+        transcriptBefore,
+        tester.widget<MarkdownBody>(markdownFinder.first),
+      ),
+      isTrue,
+    );
+
+    await tester.pump(const Duration(milliseconds: 349));
+    expect(api.historySaveCount, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(api.historySaveCount, 1);
+    expect((jsonDecode(api.history) as List).single['draft'], 'draft');
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
   });
 
   testWidgets('图片可预览、保存为草稿并单独发送', (tester) async {
@@ -812,7 +859,8 @@ void main() {
     expect(jsonDecode(api.titleRequests.single.messagesJson), containsAll([
       containsPair('content', '4'),
       containsPair('content', '第四项是重启应用。'),
-    ]));
+      ]),
+    );
     await tester.tap(find.byTooltip('历史会话'));
     await tester.pumpAndSettle();
     final before = (jsonDecode(api.history) as List).single as Map;
@@ -832,6 +880,74 @@ void main() {
     final cleared = (jsonDecode(api.history) as List).single as Map;
     expect(cleared['title'], isNull);
     expect(cleared['draft'], '待发送草稿');
+    app.dispose();
+  });
+
+  testWidgets('打开长历史会话定位到末尾，上滚后可一键回到底部', (tester) async {
+    api.history = jsonEncode([
+      {
+        'id': 'long-history',
+        'title': 'Long history',
+        'messages': [
+          for (var index = 0; index < 35; index++)
+            {'role': 'user', 'content': 'Earlier message $index'},
+          {
+            'role': 'assistant',
+            'content': List.generate(
+              55,
+              (index) => 'Detail $index',
+            ).followedBy(['End of history']).join('\n\n'),
+          },
+        ],
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    final history = find.byTooltip('历史会话');
+    await tester.tap(history);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Long history'));
+    await tester.pumpAndSettle();
+
+    final messages = find.descendant(
+      of: find.byKey(const ValueKey('ai-dock-panel')),
+      matching: find.byType(ListView),
+    );
+    final controller = tester.widget<ListView>(messages).controller!;
+    final end = find.text('End of history', findRichText: true);
+    final jump = find.byTooltip('滚动到底部');
+    expect(controller.position.extentAfter, closeTo(0, 1));
+    expect(end.hitTestable(), findsOneWidget);
+    expect(jump, findsNothing);
+
+    for (final position in ['right', 'bottom']) {
+      app.config['ai']['panelPosition'] = position;
+      app.notifyListeners();
+      await tester.pumpAndSettle();
+      final scrollPoint = tester.getTopLeft(messages) + const Offset(12, 12);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: scrollPoint,
+          scrollDelta: const Offset(0, -450),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final arrow = find.byIcon(Icons.arrow_downward);
+      expect(
+        controller.position.extentAfter,
+        greaterThan(200),
+        reason: position,
+      );
+      expect(jump, findsOneWidget, reason: position);
+      expect(arrow.hitTestable(), findsOneWidget, reason: position);
+      await tester.tap(arrow);
+      await tester.pumpAndSettle();
+      expect(controller.position.extentAfter, closeTo(0, 1));
+      expect(end.hitTestable(), findsOneWidget);
+      expect(jump, findsNothing);
+    }
+
+    await tester.pumpWidget(const SizedBox.shrink());
     app.dispose();
   });
 
@@ -1289,6 +1405,19 @@ void main() {
       );
 
       final first = find.text('First paragraph.', findRichText: true);
+      for (final text in [
+        'First paragraph.',
+        'Second paragraph.',
+        'example.com\n192.0.2.1',
+      ]) {
+        final paragraph = find.byWidgetPredicate(
+          (widget) => widget is RichText && widget.text.toPlainText() == text,
+        );
+        expect(
+          tester.widget<RichText>(paragraph).selectionColor,
+          const Color(0xff365a9d),
+        );
+      }
       final last = find.text('Last paragraph.', findRichText: true);
       final firstBounds = tester.getRect(first);
       final lastBounds = tester.getRect(last);
@@ -1345,7 +1474,9 @@ void main() {
     api.agentChats.single.events.add(
       const ai.AiChatEvent(kind: 'delta', text: 'Copyable response.'),
     );
-    api.agentChats.single.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    api.agentChats.single.events.add(
+      const ai.AiChatEvent(kind: 'done', text: ''),
+    );
     await tester.pumpAndSettle();
 
     String? clipboard;
@@ -1398,8 +1529,12 @@ void main() {
 
   testWidgets('交接摘要可预览，新对话保留旧会话并携带摘要', (tester) async {
     final app = await mountWorkspace(tester);
-    api.digestResponses['handoff'] = 'Keep the constraints and current findings.';
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'analyze this');
+    api.digestResponses['handoff'] =
+        'Keep the constraints and current findings.';
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'analyze this',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
@@ -1411,7 +1546,10 @@ void main() {
 
     await tester.tap(find.byTooltip('交接到新对话'));
     await tester.pumpAndSettle();
-    expect(find.text('Keep the constraints and current findings.'), findsOneWidget);
+    expect(
+      find.text('Keep the constraints and current findings.'),
+      findsOneWidget,
+    );
     final handoffDigest = api.conversationDigests.singleWhere(
       (request) => request.purpose == 'handoff',
     );
@@ -1432,7 +1570,9 @@ void main() {
       ),
     );
     expect(
-      (savedOldConversation['messages'] as List).map((message) => message['content']),
+      (savedOldConversation['messages'] as List).map(
+        (message) => message['content'],
+      ),
       containsAll(['analyze this', 'The answer so far.']),
     );
 
@@ -1443,7 +1583,9 @@ void main() {
     expect(api.chats, hasLength(2));
     expect(
       api.chats.last.context,
-      contains('Conversation handoff:\nKeep the constraints and current findings.'),
+      contains(
+        'Conversation handoff:\nKeep the constraints and current findings.',
+      ),
     );
     app.dispose();
   });
@@ -1458,7 +1600,10 @@ void main() {
     api.digestResponses['memory'] = jsonEncode([
       'Use example.com for documentation URLs.',
     ]);
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'inspect project');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'inspect project',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
@@ -1474,7 +1619,9 @@ void main() {
     api.agentChats.last.events.add(
       const ai.AiChatEvent(kind: 'delta', text: 'Use example.com in docs.'),
     );
-    api.agentChats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    api.agentChats.last.events.add(
+      const ai.AiChatEvent(kind: 'done', text: ''),
+    );
     await tester.pumpAndSettle();
 
     final memoryDigest = api.conversationDigests.singleWhere(
@@ -1485,14 +1632,16 @@ void main() {
       'user',
       'assistant',
     ]);
-    expect(memoryTranscript.any((message) => message.containsKey('tool_calls')), isFalse);
+    expect(
+      memoryTranscript.any((message) => message.containsKey('tool_calls')),
+      isFalse,
+    );
     expect(api.memoryAppends, hasLength(1));
     final savedScope = jsonDecode(api.memoryAppends.single.scopeJson) as Map;
     expect(savedScope['key'], 'local/local-one//tmp');
-    expect(
-      jsonDecode(api.memoryAppends.single.notesJson),
-      ['Use example.com for documentation URLs.'],
-    );
+    expect(jsonDecode(api.memoryAppends.single.notesJson), [
+      'Use example.com for documentation URLs.',
+    ]);
 
     await tester.tap(find.byTooltip('新对话'));
     await tester.pumpAndSettle();
@@ -1501,18 +1650,26 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     expect(api.agentChats, hasLength(3));
-    expect(api.agentChats.last.context, contains('Use example.com for documentation URLs.'));
+    expect(
+      api.agentChats.last.context,
+      contains('Use example.com for documentation URLs.'),
+    );
 
     api.digestResponses['memory'] = '[]';
     api.agentChats.last.events.add(
       const ai.AiChatEvent(kind: 'delta', text: 'No additional durable facts.'),
     );
-    api.agentChats.last.events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    api.agentChats.last.events.add(
+      const ai.AiChatEvent(kind: 'done', text: ''),
+    );
     await tester.pumpAndSettle();
 
     await tester.tap(find.byTooltip('长期记忆'));
     await tester.pumpAndSettle();
-    expect(find.text('Use example.com for documentation URLs.'), findsOneWidget);
+    expect(
+      find.text('Use example.com for documentation URLs.'),
+      findsOneWidget,
+    );
     expect(find.text('local-one · /tmp'), findsOneWidget);
     await tester.tap(find.byTooltip('删除'));
     await tester.pumpAndSettle();
@@ -1523,12 +1680,18 @@ void main() {
 
     await tester.tap(find.byTooltip('新对话'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'after deletion');
+    await tester.enterText(
+      find.byKey(const ValueKey('ai-input')),
+      'after deletion',
+    );
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     expect(api.agentChats, hasLength(4));
-    expect(api.agentChats.last.context, isNot(contains('Use example.com for documentation URLs.')));
+    expect(
+      api.agentChats.last.context,
+      isNot(contains('Use example.com for documentation URLs.')),
+    );
     app.dispose();
   });
 

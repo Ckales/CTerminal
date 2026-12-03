@@ -1062,7 +1062,8 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
                 _suggestionPopup(colors, metrics, size.height),
                 if (_bellFlash > 0) Positioned.fill(child: IgnorePointer(child: ColoredBox(color: Colors.white.withValues(alpha: _bellFlash)))),
                 if (session.exited) _exitBar(colors),
-                if (_searchOpen) Positioned(top: 8, right: 16, child: _searchBar(colors)),
+                if (_searchOpen)
+                  Positioned(top: widget.tab.sessions.length > 1 ? 34 : 8, right: 16, child: _searchBar(colors)),
               ]),
             ),
           ),
