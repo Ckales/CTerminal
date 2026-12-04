@@ -359,7 +359,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
             child: snapshot.connectionState != ConnectionState.done
                 ? Text(tr('正在生成交接摘要…'))
                 : SingleChildScrollView(
-                    child: SelectableText(
+                    child: _aiSelectableText(
                       snapshot.hasError
                           ? tr('生成交接摘要失败：{error}', {
                               'error': '${snapshot.error}',
@@ -777,7 +777,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
                       children: [
                         for (final entry in entries)
                           ListTile(
-                            title: SelectableText(entry['text'] as String),
+                            title: _aiSelectableText(entry['text'] as String),
                             subtitle: Text(
                               (entry['scope'] as Map)['label'] as String,
                             ),
@@ -1909,7 +1909,7 @@ class _AiPanelState extends State<_AiPanel> {
                     builder: (context) => AlertDialog(
                       title: Text(tr('交接摘要')),
                       content: SingleChildScrollView(
-                        child: SelectableText(chat.handoff),
+                        child: _aiSelectableText(chat.handoff),
                       ),
                       actions: [
                         TextButton(
@@ -2187,7 +2187,7 @@ class _AiPanelState extends State<_AiPanel> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        SelectableText(
+                        _aiSelectableText(
                           chat.error!,
                           style: TextStyle(fontSize: 12, color: colors.danger),
                         ),
@@ -2342,32 +2342,35 @@ class _AiPanelState extends State<_AiPanel> {
                             height: height,
                             child: Actions(
                               actions: {PasteTextIntent: _pasteAction},
-                              child: TextField(
-                                key: const ValueKey('ai-input'),
+                              child: _AiCopyOnSelect(
                                 controller: _input,
-                                focusNode: _focus,
-                                enabled: true,
-                                expands: true,
-                                maxLines: null,
-                                textAlignVertical: TextAlignVertical.top,
-                                style: const TextStyle(fontSize: 13),
-                                decoration: InputDecoration(
-                                  hintText: tr('描述你想完成的操作…'),
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  contentPadding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    10,
-                                    12,
-                                    0,
+                                builder: (_) => TextField(
+                                  key: const ValueKey('ai-input'),
+                                  controller: _input,
+                                  focusNode: _focus,
+                                  enabled: true,
+                                  expands: true,
+                                  maxLines: null,
+                                  textAlignVertical: TextAlignVertical.top,
+                                  style: const TextStyle(fontSize: 13),
+                                  decoration: InputDecoration(
+                                    hintText: tr('描述你想完成的操作…'),
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    contentPadding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      10,
+                                      12,
+                                      0,
+                                    ),
                                   ),
+                                  onChanged: (value) {
+                                    chat.draft = value;
+                                    _canSend.value = chat.canSend;
+                                    widget.onDraftChanged();
+                                  },
                                 ),
-                                onChanged: (value) {
-                                  chat.draft = value;
-                                  _canSend.value = chat.canSend;
-                                  widget.onDraftChanged();
-                                },
                               ),
                             ),
                           ),
@@ -2616,7 +2619,7 @@ class _AiPanelState extends State<_AiPanel> {
             constraints: const BoxConstraints(maxHeight: 180),
             child: SingleChildScrollView(
               // Show the exact tool argument, without Markdown parsing or truncation.
-              child: SelectableText(
+              child: _aiSelectableText(
                 command,
                 style: TextStyle(
                   fontFamily: 'Menlo',
@@ -2831,6 +2834,116 @@ class _AiPanelState extends State<_AiPanel> {
       );
 }
 
+String? _selectedText(String text, TextSelection selection) {
+  if (!selection.isValid ||
+      selection.isCollapsed ||
+      selection.end > text.length) {
+    return null;
+  }
+  return selection.textInside(text);
+}
+
+Widget _aiSelectableText(String text, {TextStyle? style}) => _AiCopyOnSelect(
+  builder: (onSelection) => SelectableText(
+    text,
+    style: style,
+    onSelectionChanged: onSelection == null
+        ? null
+        : (selection, cause) => onSelection(_selectedText(text, selection)),
+  ),
+);
+
+class _AiCopyOnSelect extends StatefulWidget {
+  const _AiCopyOnSelect({required this.builder, this.controller});
+
+  final Widget Function(ValueChanged<String?>? onSelection) builder;
+  final TextEditingController? controller;
+
+  @override
+  State<_AiCopyOnSelect> createState() => _AiCopyOnSelectState();
+}
+
+class _AiCopyOnSelectState extends State<_AiCopyOnSelect> {
+  TextEditingValue? _inputValue;
+  int? _pointer;
+  String? _pendingSelection;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputValue = widget.controller?.value;
+    widget.controller?.addListener(_inputChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AiCopyOnSelect oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller == widget.controller) return;
+    oldWidget.controller?.removeListener(_inputChanged);
+    _inputValue = widget.controller?.value;
+    widget.controller?.addListener(_inputChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller?.removeListener(_inputChanged);
+    super.dispose();
+  }
+
+  void _inputChanged() {
+    final previous = _inputValue!;
+    final current = _inputValue = widget.controller!.value;
+    if (current.text != previous.text || !current.composing.isCollapsed) {
+      _pendingSelection = null;
+    } else if (current.selection != previous.selection) {
+      _selectionChanged(_selectedText(current.text, current.selection));
+    }
+  }
+
+  void _selectionChanged(String? text) {
+    if (_pointer != null) {
+      _pendingSelection = text;
+      return;
+    }
+    if (text != null && text.isNotEmpty && _enabled(AppScope.read(context))) {
+      unawaited(Clipboard.setData(ClipboardData(text: text)));
+    }
+  }
+
+  bool _enabled(AppState app) =>
+      (app.config['terminal'] as Map?)?['copyOnSelect'] == true;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = _enabled(AppScope.of(context));
+    return Listener(
+      onPointerDown: (event) {
+        if (event.buttons == kPrimaryButton && _pointer == null) {
+          _pointer = event.pointer;
+        }
+      },
+      onPointerUp: (event) {
+        if (_pointer != event.pointer) return;
+        // Let Flutter's selection recognizers finish handling the release.
+        scheduleMicrotask(() {
+          if (!mounted || _pointer != event.pointer) return;
+          final selected = _pendingSelection;
+          _pointer = null;
+          _pendingSelection = null;
+          _selectionChanged(selected);
+        });
+      },
+      onPointerCancel: (event) {
+        if (_pointer == event.pointer) {
+          _pointer = null;
+          _pendingSelection = null;
+        }
+      },
+      child: widget.builder(enabled ? _selectionChanged : null),
+    );
+  }
+}
+
 class _Message extends StatefulWidget {
   const _Message({
     super.key,
@@ -2994,8 +3107,13 @@ class _MessageState extends State<_Message> {
         ],
       ),
     );
-    return SelectionArea(
-      child: SelectionContainer(delegate: _selection, child: body),
+    return _AiCopyOnSelect(
+      builder: (onSelection) => SelectionArea(
+        onSelectionChanged: onSelection == null
+            ? null
+            : (content) => onSelection(content?.plainText),
+        child: SelectionContainer(delegate: _selection, child: body),
+      ),
     );
   }
 
@@ -3052,7 +3170,7 @@ class _MessageState extends State<_Message> {
               constraints: const BoxConstraints(maxHeight: 180),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.all(10),
-                child: SelectableText(
+                child: _aiSelectableText(
                   result['output'] as String? ?? '',
                   style: TextStyle(
                     fontSize: 12,

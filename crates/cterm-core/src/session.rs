@@ -26,6 +26,12 @@ use crate::history::History;
 use crate::input::{self, KeyInput, MouseInput};
 use crate::zmodem;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AiShell {
+    Session,
+    OpenSsh(u32),
+}
+
 /// 连接层实现：只负责把字节送出去、改窗口大小、断开。
 pub trait Transport: Send {
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
@@ -45,6 +51,14 @@ pub trait Transport: Send {
     }
     /// Whether the existing connection is at a shell prompt where a command can be sent.
     fn ai_shell_ready(&self) -> bool {
+        false
+    }
+    /// Identify the shell connection that will receive the next AI command.
+    fn ai_shell(&self) -> Option<AiShell> {
+        self.ai_shell_ready().then_some(AiShell::Session)
+    }
+    /// Whether a manual OpenSSH client that ran an AI command has exited.
+    fn ai_ssh_process_exited(&self, _pid: u32) -> bool {
         false
     }
     /// Whether the original foreground process is reading unbuffered terminal input.
@@ -190,6 +204,7 @@ struct CommandAnchor {
 
 struct AiExecution {
     call_id: String,
+    shell: AiShell,
     capture: crate::ai_terminal::MarkerCapture,
     done: bool,
     detached: bool,
@@ -842,7 +857,7 @@ impl Session {
     }
 
     /// Execute a user-confirmed command through this session's existing shell/connection.
-    /// A timed-out call blocks new AI commands until its marker arrives or the session closes.
+    /// A timed-out call keeps watching for its marker while its shell connection remains alive.
     pub fn ai_execute(&self, call_id: &str, command: &str) -> Result<String, String> {
         self.ai_execute_with_timeout(call_id, command, crate::ai_terminal::EXECUTION_TIMEOUT)
     }
@@ -880,8 +895,8 @@ impl Session {
             ));
         }
         let ready_deadline = std::time::Instant::now() + Duration::from_millis(200);
-        loop {
-            let (capability, ready) = {
+        let shell = loop {
+            let (capability, shell) = {
                 let transport = self.transport.lock().unwrap();
                 let transport = transport
                     .as_ref()
@@ -889,10 +904,10 @@ impl Session {
                 let capability = transport
                     .ai_shell_capability()
                     .ok_or_else(|| crate::i18n::tr("此终端不支持 AI 命令执行"))?;
-                (capability, transport.ai_shell_ready())
+                (capability, transport.ai_shell())
             };
-            if ready {
-                break;
+            if let Some(shell) = shell {
+                break shell;
             }
             if std::time::Instant::now() >= ready_deadline {
                 return Err(crate::trf!(
@@ -903,11 +918,23 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         };
         let mut execution = self.ai_execution.lock().unwrap();
-        if execution.is_some() {
-            return Err(crate::i18n::tr("该终端会话已有命令执行中"));
+        if let Some(active) = execution.as_ref() {
+            let disconnected = match active.shell {
+                AiShell::OpenSsh(pid) if active.detached && active.shell != shell => self
+                    .transport
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|transport| transport.ai_ssh_process_exited(pid)),
+                _ => false,
+            };
+            if !disconnected {
+                return Err(crate::i18n::tr("该终端会话已有命令执行中"));
+            }
         }
         *execution = Some(AiExecution {
             call_id: call_id.to_string(),
+            shell,
             capture: crate::ai_terminal::MarkerCapture::new(&token),
             done: false,
             detached: false,
@@ -1273,6 +1300,7 @@ pub fn screen_text(frame: &Frame) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
     use crate::frame::RUN_MATCH;
@@ -1281,6 +1309,8 @@ mod tests {
     struct Recorder {
         written: Arc<Mutex<Vec<u8>>>,
         sizes: Arc<Mutex<Vec<WinSize>>>,
+        foreground_ssh: Arc<AtomicU32>,
+        live_ssh: Arc<AtomicU32>,
     }
 
     impl Transport for Recorder {
@@ -1304,6 +1334,17 @@ mod tests {
         fn ai_shell_ready(&self) -> bool {
             true
         }
+
+        fn ai_shell(&self) -> Option<AiShell> {
+            match self.foreground_ssh.load(Ordering::Relaxed) {
+                0 => Some(AiShell::Session),
+                pid => Some(AiShell::OpenSsh(pid)),
+            }
+        }
+
+        fn ai_ssh_process_exited(&self, pid: u32) -> bool {
+            self.live_ssh.load(Ordering::Relaxed) != pid
+        }
     }
 
     const SIZE: WinSize = WinSize {
@@ -1319,6 +1360,8 @@ mod tests {
         events: Receiver<SessionEvent>,
         written: Arc<Mutex<Vec<u8>>>,
         sizes: Arc<Mutex<Vec<WinSize>>>,
+        foreground_ssh: Arc<AtomicU32>,
+        live_ssh: Arc<AtomicU32>,
     }
 
     impl Harness {
@@ -1340,9 +1383,13 @@ mod tests {
             let (session, tx) = Session::new(options, SIZE, sink);
             let written = Arc::new(Mutex::new(Vec::new()));
             let sizes = Arc::new(Mutex::new(Vec::new()));
+            let foreground_ssh = Arc::new(AtomicU32::new(0));
+            let live_ssh = Arc::new(AtomicU32::new(0));
             session.attach(Box::new(Recorder {
                 written: written.clone(),
                 sizes: sizes.clone(),
+                foreground_ssh: foreground_ssh.clone(),
+                live_ssh: live_ssh.clone(),
             }));
             Harness {
                 session,
@@ -1350,6 +1397,8 @@ mod tests {
                 events,
                 written,
                 sizes,
+                foreground_ssh,
+                live_ssh,
             }
         }
 
@@ -1548,11 +1597,45 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_ai_execution_releases_the_local_shell_after_openssh_exits() {
+        let harness = Harness::new();
+        let session = &harness.session;
+        harness.foreground_ssh.store(42, Ordering::Relaxed);
+        harness.live_ssh.store(42, Ordering::Relaxed);
+        let result = session
+            .ai_execute_with_timeout("remote", "pwd", Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result).unwrap()["status"],
+            "timeout"
+        );
+        harness.take_written();
+
+        // A suspended OpenSSH job can still resume. It still owns its capture.
+        harness.foreground_ssh.store(0, Ordering::Relaxed);
+        assert_eq!(
+            session
+                .ai_execute_with_timeout("local", "pwd", Duration::ZERO)
+                .unwrap_err(),
+            crate::i18n::tr("该终端会话已有命令执行中")
+        );
+        assert!(harness.take_written().is_empty());
+
+        // Once OpenSSH exits, it cannot emit the missing end marker.
+        harness.live_ssh.store(0, Ordering::Relaxed);
+        session
+            .ai_execute_with_timeout("local", "pwd", Duration::ZERO)
+            .unwrap();
+        assert!(!harness.take_written().is_empty());
+    }
+
+    #[test]
     fn keyboard_can_exit_a_pager_while_ai_waits_on_the_main_screen() {
         let harness = Harness::new();
         let session = &harness.session;
         *session.ai_execution.lock().unwrap() = Some(AiExecution {
             call_id: "pager".into(),
+            shell: AiShell::Session,
             capture: crate::ai_terminal::MarkerCapture::new("pager"),
             done: false,
             detached: false,

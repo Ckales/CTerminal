@@ -1452,6 +1452,114 @@ void main() {
     }),
   );
 
+  testWidgets('AI 回复拖选完成后按现有设置自动复制', (tester) async {
+    final app = await mountWorkspace(tester);
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'explain');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    final events = api.chats.single.events;
+    events.add(
+      const ai.AiChatEvent(
+        kind: 'delta',
+        text:
+            'First paragraph.\n\n```text\nexample.com\n```\n\nLast paragraph.',
+      ),
+    );
+    events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+
+    final clipboard = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final first = find.text('First paragraph.', findRichText: true);
+    final last = find.text('Last paragraph.', findRichText: true);
+    for (final enabled in [false, true]) {
+      await app.updateConfig(
+        (config) => config['terminal']['copyOnSelect'] = enabled,
+      );
+      await tester.pumpAndSettle();
+      final start = tester.getRect(first).centerLeft + const Offset(1, 0);
+      final end = tester.getRect(last).centerRight - const Offset(1, 0);
+      final mouse = await tester.startGesture(
+        start,
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveTo(tester.getCenter(last));
+      await tester.pump();
+      await mouse.moveTo(end);
+      await tester.pump();
+      expect(clipboard, isEmpty);
+      await mouse.up();
+      await tester.pump();
+      expect(
+        clipboard,
+        enabled
+            ? ['First paragraph.\n\nexample.com\n\nLast paragraph.']
+            : isEmpty,
+      );
+    }
+    await tester.tapAt(tester.getCenter(first), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(clipboard, hasLength(1));
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('AI 输入框拖选草稿后自动复制选中的文字', (tester) async {
+    final app = await mountWorkspace(tester);
+    await app.updateConfig(
+      (config) => config['terminal']['copyOnSelect'] = true,
+    );
+    final input = find.byKey(const ValueKey('ai-input'));
+    await tester.enterText(input, 'Draft selection');
+    await tester.pumpAndSettle();
+
+    final clipboard = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final editable = find.descendant(
+      of: input,
+      matching: find.byType(EditableText),
+    );
+    final render = tester.state<EditableTextState>(editable).renderEditable;
+    Offset at(int offset) => render.localToGlobal(
+      render.getLocalRectForCaret(TextPosition(offset: offset)).centerLeft,
+    );
+    final mouse = await tester.startGesture(
+      at(0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.moveTo(at(5));
+    await tester.pump();
+    expect(clipboard, isEmpty);
+    await mouse.up();
+    await tester.pump();
+    expect(clipboard, ['Draft']);
+    expect(tester.widget<TextField>(input).controller!.text, 'Draft selection');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
   testWidgets('AI 回复选择后应用重建仍可用 Cmd+C 复制', (tester) async {
     final session = _session('shell');
     final app = await mountWorkspace(

@@ -8,7 +8,7 @@ use std::thread;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 
-use crate::session::{Output, Transport, WinSize};
+use crate::session::{AiShell, Output, Transport, WinSize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,7 +205,7 @@ fn process_executable(pid: libc::pid_t) -> Option<std::path::PathBuf> {
 #[cfg(unix)]
 enum AiForeground {
     LocalShell,
-    Ssh { interactive: bool },
+    Ssh { pid: u32, interactive: bool },
 }
 
 #[cfg(unix)]
@@ -223,7 +223,10 @@ impl LocalTransport {
             let interactive = master.get_termios().is_some_and(|settings| {
                 settings.local_flags.bits() & (libc::ISIG | libc::ICANON | libc::ECHO) == 0
             });
-            return Some(AiForeground::Ssh { interactive });
+            return Some(AiForeground::Ssh {
+                pid: u32::try_from(foreground).ok()?,
+                interactive,
+            });
         }
         self.pid
             .is_some_and(|pid| u32::try_from(foreground) == Ok(pid))
@@ -264,17 +267,36 @@ impl Transport for LocalTransport {
     }
 
     fn ai_shell_ready(&self) -> bool {
+        self.ai_shell().is_some()
+    }
+
+    fn ai_shell(&self) -> Option<AiShell> {
         #[cfg(unix)]
         {
-            matches!(
-                self.foreground_ai_shell(),
-                Some(AiForeground::LocalShell | AiForeground::Ssh { interactive: true })
-            )
+            match self.foreground_ai_shell()? {
+                AiForeground::LocalShell => Some(AiShell::Session),
+                AiForeground::Ssh {
+                    pid,
+                    interactive: true,
+                } => Some(AiShell::OpenSsh(pid)),
+                AiForeground::Ssh { .. } => None,
+            }
         }
         #[cfg(not(unix))]
         {
-            false
+            None
         }
+    }
+
+    #[cfg(unix)]
+    fn ai_ssh_process_exited(&self, pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // Signal 0 probes existence without delivering a signal to the process.
+        pid > 0
+            && unsafe { libc::kill(pid, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     fn line_editor_ready(&self) -> bool {

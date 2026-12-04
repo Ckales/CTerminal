@@ -312,6 +312,37 @@ void main() {
       }
     });
 
+    testWidgets('从右往左拖入终端左边距时选中行首字符', (tester) async {
+      final app = await boot(tester);
+      final session = app.activeSession!;
+      final paint = find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter is TerminalPainter);
+      final painter = tester.widget<CustomPaint>(paint).painter! as TerminalPainter;
+      const line = 'ubuntu@example.com';
+
+      try {
+        tester.testTextInput.enterText('printf \'%s\\n\' $line');
+        await press(tester, LogicalKeyboardKey.enter);
+        await waitFor(tester, () => screen(session).split('\n').contains(line), what: '行首输出');
+        final row = screen(session).split('\n').indexOf(line);
+        Offset at(double col) => tester.getTopLeft(paint) + Offset(
+          painter.padding + col * painter.metrics.cellWidth,
+          painter.padding + (row + 0.5) * painter.metrics.cellHeight,
+        );
+
+        final drag = await tester.startGesture(at(line.length + 0.25), kind: PointerDeviceKind.mouse);
+        await drag.moveTo(at(0.25));
+        expect(termSelectionText(id: session.id), line);
+        await drag.moveTo(at(-0.25));
+        expect(termSelectionText(id: session.id), line);
+        await drag.up();
+        await tester.pump();
+        expect(termSelectionText(id: session.id), line);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        app.dispose();
+      }
+    });
+
     testWidgets('单击本地 zsh 折行命令中的宽字符边界', (tester) async {
       final app = await boot(tester, profile: _zshProfile);
       final session = app.activeSession!;

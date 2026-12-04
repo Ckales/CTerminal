@@ -525,7 +525,9 @@ class _TerminalViewState extends State<TerminalView> with DeltaTextInputClient {
     final y = (position.dy - _padding) / metrics.cellHeight;
     final maxCol = (frame?.cols ?? 1) - 1;
     final maxRow = (frame?.rows ?? 1) - 1;
-    return (col: x.floor().clamp(0, maxCol), row: y.floor().clamp(0, maxRow), right: x - x.floor() > 0.5);
+    final col = x.floor().clamp(0, maxCol);
+    // 边距位于首列左侧或末列右侧，半格判断以夹紧后的列为准。
+    return (col: col, row: y.floor().clamp(0, maxRow), right: x - col > 0.5);
   }
 
   int _buttonOf(PointerEvent event) {
