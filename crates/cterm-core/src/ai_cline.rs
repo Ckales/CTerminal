@@ -6,6 +6,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::*;
 
+const WORKER_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
+const ACTIVITY_LINE: &[u8] = b"{\"kind\":\"activity\"}\n";
+
 #[path = "cline_runtime.rs"]
 mod runtime;
 
@@ -15,6 +18,7 @@ pub(super) async fn stream<F>(
     body: &str,
     cancelled: Arc<AtomicBool>,
     tools_enabled: bool,
+    idle_timeout: Duration,
     on_event: &mut F,
 ) -> Result<ChatStreamOutcome, String>
 where
@@ -49,36 +53,59 @@ where
         .take()
         .ok_or_else(|| tr("无法启动 Cline SDK"))?;
 
-    let start = tokio::time::Instant::now();
     tokio::select! {
         biased;
         _ = wait_for_cancel(cancelled.clone()) => return Ok(ChatStreamOutcome::Cancelled),
-        result = tokio::time::timeout(HEADER_TIMEOUT, stdin.write_all(input.as_bytes())) => {
-            result.map_err(|_| tr("等待 AI 响应头超时"))?
-                .map_err(|_| tr("Cline SDK 请求失败，请查看日志"))?;
+        result = tokio::time::timeout(WORKER_INPUT_TIMEOUT, stdin.write_all(input.as_bytes())) => {
+            result.ok().and_then(Result::ok)
+                .ok_or_else(|| tr("Cline SDK 请求失败，请查看日志"))?;
         }
     }
     drop(stdin);
 
-    let mut reader = BufReader::new(stdout);
+    read_events(
+        BufReader::new(stdout),
+        api_key,
+        cancelled,
+        tools_enabled,
+        idle_timeout,
+        on_event,
+    )
+    .await
+}
+
+async fn read_events<R, F>(
+    mut reader: R,
+    api_key: &str,
+    cancelled: Arc<AtomicBool>,
+    tools_enabled: bool,
+    idle_timeout: Duration,
+    on_event: &mut F,
+) -> Result<ChatStreamOutcome, String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    F: FnMut(ChatEvent) -> bool,
+{
     let mut buffer = Vec::new();
     let mut response_bytes = 0;
     let mut last_status = None;
     loop {
         buffer.clear();
-        let max_event_bytes = (MAX_SSE_BYTES - response_bytes + 1) as u64;
+        let max_event_bytes = (MAX_SSE_BYTES - response_bytes + 1).max(ACTIVITY_LINE.len()) as u64;
         let mut limited = (&mut reader).take(max_event_bytes);
         let size = tokio::select! {
             biased;
             _ = wait_for_cancel(cancelled.clone()) => return Ok(ChatStreamOutcome::Cancelled),
-            _ = tokio::time::sleep_until(start + STREAM_TOTAL_TIMEOUT) => return Err(tr("AI 请求超过总时限")),
-            result = tokio::time::timeout(STREAM_IDLE_TIMEOUT, limited.read_until(b'\n', &mut buffer)) => {
+            result = tokio::time::timeout(idle_timeout, limited.read_until(b'\n', &mut buffer)) => {
                 result.map_err(|_| tr("AI 流式响应读取超时"))?
                     .map_err(|_| tr("AI 请求读取失败"))?
             }
         };
         if size == 0 {
             return Err(tr("AI 流式响应已截断"));
+        }
+        if buffer == ACTIVITY_LINE {
+            continue;
         }
         response_bytes += size;
         if response_bytes > MAX_SSE_BYTES {
@@ -144,5 +171,60 @@ where
             }
             _ => return Err(tr("AI 流式响应格式无法识别")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upstream_activity_keeps_the_stream_alive_without_visible_text() {
+        let idle_timeout = Duration::from_millis(300);
+        let (mut worker, host) = tokio::io::duplex(1024);
+        let producer = async {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                worker.write_all(ACTIVITY_LINE).await.unwrap();
+            }
+            worker
+                .write_all(b"{\"kind\":\"delta\",\"text\":\"response\"}\n{\"kind\":\"done\"}\n")
+                .await
+                .unwrap();
+        };
+        let mut events = Vec::new();
+        let mut collect = |event| {
+            events.push(event);
+            true
+        };
+        let (outcome, _) = tokio::join!(
+            read_events(
+                BufReader::new(host),
+                "unit-test-key",
+                Arc::new(AtomicBool::new(false)),
+                false,
+                idle_timeout,
+                &mut collect,
+            ),
+            producer,
+        );
+        assert_eq!(outcome, Ok(ChatStreamOutcome::Completed));
+        assert_eq!(events, [ChatEvent::Delta("response".into())]);
+    }
+
+    #[tokio::test]
+    async fn stalled_worker_reports_read_timeout() {
+        let (mut worker, host) = tokio::io::duplex(1024);
+        worker.write_all(ACTIVITY_LINE).await.unwrap();
+        let result = read_events(
+            BufReader::new(host),
+            "unit-test-key",
+            Arc::new(AtomicBool::new(false)),
+            false,
+            Duration::from_millis(20),
+            &mut |_| panic!("activity is not a visible chat event"),
+        )
+        .await;
+        assert_eq!(result, Err(tr("AI 流式响应读取超时")));
     }
 }

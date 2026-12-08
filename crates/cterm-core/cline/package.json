@@ -5,6 +5,7 @@
   "engines": { "node": ">=22" },
   "dependencies": {
     "@cline/agents": "0.2.2",
-    "@cline/llms": "0.2.2"
+    "@cline/llms": "0.2.2",
+    "undici": "6.29.1"
   }
 }

@@ -84,6 +84,7 @@ class SplitView extends StatelessWidget {
             child: SftpPanel(
               key: ObjectKey(session),
               session: session,
+              visible: visible,
               paneCloseButton: closeButton,
               onClose: () {
                 app.focusPane(tab, session);

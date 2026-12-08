@@ -8,6 +8,7 @@ import '../app_state.dart';
 import '../src/rust/api/sftp.dart' as rust;
 import '../terminal/terminal_session.dart';
 import '../theme.dart';
+import '../window_control.dart';
 import 'selector.dart';
 import '../i18n.dart';
 
@@ -71,11 +72,12 @@ class _Transfer {
 }
 
 class SftpPanel extends StatefulWidget {
-  const SftpPanel({super.key, required this.session, required this.onClose, this.paneCloseButton});
+  const SftpPanel({super.key, required this.session, required this.onClose, this.paneCloseButton, this.visible = true});
 
   final TerminalSession session;
   final VoidCallback onClose;
   final Widget? paneCloseButton;
+  final bool visible;
 
   @override
   State<SftpPanel> createState() => _SftpPanelState();
@@ -119,6 +121,7 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 
   Rect? _globalRect() {
+    if (!widget.visible) return null;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.attached || !box.hasSize) return null;
     return box.localToGlobal(Offset.zero) & box.size;
@@ -222,14 +225,21 @@ class _SftpPanelState extends State<SftpPanel> {
     _track(transfer, rust.sftpDownload(id: id, remote: remoteJoin(_path, entry.name), local: local));
   }
 
-  /// 拖到面板上的本地文件 / 文件夹上传到当前目录
-  void _uploadAll(List<String> paths) {
+  Future<void> _pickUploads() async {
+    final destination = _path;
+    final paths = await WindowControl.pickFiles();
+    if (mounted) _uploadAll(paths, directory: destination);
+  }
+
+  /// 所选文件或拖到面板上的文件 / 文件夹上传到目标目录
+  void _uploadAll(List<String> paths, {String? directory}) {
     final id = _sftp;
     if (id == null) return;
+    final destination = directory ?? _path;
     for (final path in paths) {
       final name = path.split(Platform.pathSeparator).where((part) => part.isNotEmpty).last;
       final transfer = _Transfer(name: name, upload: true, localPath: path);
-      _track(transfer, rust.sftpUpload(id: id, local: path, remote: remoteJoin(_path, name)));
+      _track(transfer, rust.sftpUpload(id: id, local: path, remote: remoteJoin(destination, name)));
     }
   }
 
@@ -319,6 +329,7 @@ class _SftpPanelState extends State<SftpPanel> {
                       if (name == null || name.trim().isEmpty) return;
                       await _run((id) => rust.sftpMkdir(id: id, path: remoteJoin(_path, name.trim())));
                     }),
+              tool(Icons.file_upload_outlined, '上传文件', _loading || _path.isEmpty ? null : _pickUploads),
               tool(widget.paneCloseButton == null ? Icons.close : Icons.chevron_right, '关闭 SFTP 文件面板', widget.onClose),
               ?widget.paneCloseButton,
             ]),

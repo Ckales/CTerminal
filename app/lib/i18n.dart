@@ -142,6 +142,11 @@ const _english = <String, String>{
   'AI 设置': 'AI settings',
   '面板位置': 'Panel position',
   '推理强度': 'Reasoning effort',
+  '流式读取超时（分钟）': 'Streaming read timeout (minutes)',
+  '等待首个响应或连续无新数据时的时限，默认 20 分钟':
+      'Time to wait for the first response or between incoming data. Defaults to 20 minutes.',
+  '流式读取超时请输入正整数分钟':
+      'Enter a positive whole number of minutes for the streaming read timeout',
   '默认由服务决定，支持的档位取决于模型':
       'The service chooses the default. Available levels depend on the model.',
   '关闭推理': 'Off',
@@ -583,6 +588,7 @@ const _english = <String, String>{
 
   // SFTP
   '打开': 'Open',
+  '上传文件': 'Upload files',
   '下载到“下载”文件夹': 'Download to Downloads',
   '复制路径': 'Copy path',
   '删除{kind}？': 'Delete {kind}?',

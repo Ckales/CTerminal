@@ -8,6 +8,7 @@ import 'package:cterminal/src/rust/frb_generated.dart';
 import 'package:cterminal/terminal/terminal_session.dart';
 import 'package:cterminal/theme.dart';
 import 'package:cterminal/ui/sftp_panel.dart';
+import 'package:cterminal/window_control.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -65,7 +66,7 @@ void main() {
     RustLib.initMock(api: api);
   });
 
-  testWidgets('列表、进入目录、下载进度、拖放上传', (tester) async {
+  testWidgets('列表、进入目录、下载进度、拖放和选取上传', (tester) async {
     // 面板只用到 AppState 的拖放登记，给最小配置即可
     final app = AppState(config: {'hotkeys': <String, dynamic>{}, 'application': {'englishInputOnActivate': true}});
     final session = TerminalSession(profile: {'id': 's', 'name': 'web', 'type': 'ssh', 'options': <String, dynamic>{}});
@@ -114,10 +115,67 @@ void main() {
     await tester.tap(find.text('logs'));
     await tester.pumpAndSettle();
     expect(find.text('today.log'), findsOneWidget);
+
+    // 选取本地文件时，取消不传输，多选上传到当前打开的目录。
+    const localPaths = ['/tmp/first.txt', '/tmp/second.txt'];
+    var picked = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(WindowControl.channel, (call) async {
+      return call.method == 'pickFiles' ? picked : null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(WindowControl.channel, null));
+    final upload = find.byTooltip('上传文件');
+    await tester.tap(upload);
+    await tester.pumpAndSettle();
+    expect(api.uploads, hasLength(1));
+
+    picked = localPaths;
+    await tester.tap(upload);
+    await tester.pumpAndSettle();
+    expect(api.uploads.skip(1), [
+      ('/tmp/first.txt', '/home/me/logs/first.txt'),
+      ('/tmp/second.txt', '/home/me/logs/second.txt'),
+    ]);
+    expect(find.text('完成'), findsNWidgets(3));
+
     await tester.tap(find.byTooltip('上一级'));
     await tester.pumpAndSettle();
-    // 上传完成后会刷新一次当前目录
-    expect(api.listed, ['/home/me', '/home/me', '/home/me/logs', '/home/me']);
+    expect(api.listed, ['/home/me', '/home/me', '/home/me/logs', '/home/me/logs', '/home/me/logs', '/home/me']);
+  });
+
+  testWidgets('拖放只上传到可见的 SFTP 面板', (tester) async {
+    final app = AppState(config: {'hotkeys': <String, dynamic>{}, 'application': {'englishInputOnActivate': true}});
+    final background = TerminalSession(profile: {'id': 'background', 'type': 'ssh', 'options': <String, dynamic>{}});
+    final foreground = TerminalSession(profile: {'id': 'foreground', 'type': 'ssh', 'options': <String, dynamic>{}});
+    await tester.pumpWidget(AppScope(
+      state: app,
+      child: AppTheme(
+        colors: AppColors.dark,
+        child: MaterialApp(
+          home: Scaffold(body: Stack(fit: StackFit.expand, children: [
+            Offstage(
+              child: SftpPanel(session: background, visible: false, onClose: () {}),
+            ),
+            SftpPanel(session: foreground, onClose: () {}),
+          ])),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final pathField = find.byType(TextField);
+    await tester.enterText(pathField, '/home/me/logs');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+
+    final uploadCount = api.uploads.length;
+    app.dropFiles(['/tmp/report.pdf'], tester.getCenter(find.byType(SftpPanel)));
+    await tester.pumpAndSettle();
+    expect(api.uploads.skip(uploadCount), [('/tmp/report.pdf', '/home/me/logs/report.pdf')]);
+
+    await tester.pumpWidget(const SizedBox());
+    foreground.dispose();
+    background.dispose();
+    app.dispose();
   });
 
   testWidgets('通过 SFTP 标题栏关闭窗格会释放正在打开的文件连接', (tester) async {

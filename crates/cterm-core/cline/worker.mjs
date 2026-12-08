@@ -1,8 +1,17 @@
+import { once } from 'node:events';
 import { Agent } from '@cline/agents';
 import { createGateway } from '@cline/llms';
+import { Agent as HttpAgent } from 'undici';
 
 const emit = (kind, fields = {}) =>
   process.stdout.write(JSON.stringify({ kind, ...fields }) + '\n');
+
+// The host applies the configured idle timeout to headers and body activity.
+const dispatcher = new HttpAgent({ headersTimeout: 0, bodyTimeout: 0 });
+
+async function reportActivity() {
+  if (!emit('activity')) await once(process.stdout, 'drain');
+}
 
 function toAgentMessages(messages) {
   const toolNames = new Map();
@@ -143,7 +152,7 @@ async function runTurn(baseUrl, apiKey, request, responses) {
     fetch: async (input, options) => {
       const address = new URL(input instanceof Request ? input.url : input);
       if (address.origin !== configuredOrigin) throw new Error('Unexpected AI service address.');
-      const fetchOptions = { ...options, redirect: 'error' };
+      const fetchOptions = { ...options, redirect: 'error', dispatcher };
       // Preserve the host's tool setting after either SDK provider serializes its request.
       if (tools.length > 0 && typeof request.parallel_tool_calls === 'boolean' &&
           fetchOptions.method === 'POST' && typeof fetchOptions.body === 'string') {
@@ -152,6 +161,7 @@ async function runTurn(baseUrl, apiKey, request, responses) {
         fetchOptions.body = JSON.stringify(body);
       }
       const response = await fetch(input, fetchOptions);
+      await reportActivity();
       if (!response.ok) {
         const details = await errorDetails(response.clone());
         emit('http_error', {
@@ -162,8 +172,16 @@ async function runTurn(baseUrl, apiKey, request, responses) {
           param: details.param,
         });
         switchProtocol ||= tools.length > 0 && needsResponses(response.status, details);
+        return response;
       }
-      return response;
+      if (!response.body) return response;
+      const trackedBody = response.body.pipeThrough(new TransformStream({
+        async transform(chunk, controller) {
+          await reportActivity();
+          controller.enqueue(chunk);
+        },
+      }));
+      return new Response(trackedBody, response);
     },
   });
   const prefixCount = request.contextPrefixMessages ?? 0;
@@ -249,4 +267,6 @@ try {
   }
 } catch {
   emit('error');
+} finally {
+  await dispatcher.destroy();
 }

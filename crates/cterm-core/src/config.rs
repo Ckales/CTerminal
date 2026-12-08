@@ -64,6 +64,7 @@ pub struct AiSettings {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<AiReasoningEffort>,
+    pub stream_timeout_minutes: u32,
     pub panel_position: AiPanelPosition,
     pub input_source: AiInputSource,
     pub system_prompt: String,
@@ -77,6 +78,7 @@ impl Default for AiSettings {
             base_url: String::new(),
             model: String::new(),
             reasoning_effort: None,
+            stream_timeout_minutes: 20,
             panel_position: AiPanelPosition::Right,
             input_source: AiInputSource::Current,
             system_prompt: String::new(),
@@ -1013,6 +1015,9 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
 }
 
 fn validate_ai_settings(settings: &AiSettings) -> Result<(), String> {
+    if settings.stream_timeout_minutes == 0 {
+        return Err(tr("流式读取超时请输入正整数分钟"));
+    }
     if settings.prompt_presets.is_empty() {
         return Err(tr("至少需要一个 AI 提示预设"));
     }
@@ -1198,6 +1203,7 @@ mod tests {
         assert_eq!(config.ai, AiSettings::default());
         assert_eq!(config.ai.panel_position, AiPanelPosition::Right);
         assert_eq!(config.ai.input_source, AiInputSource::Current);
+        assert_eq!(config.ai.stream_timeout_minutes, 20);
         assert_eq!(config.ai.active_preset, "general");
         assert_eq!(
             config
@@ -1208,13 +1214,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["general", "command", "diagnose", "explain"]
         );
-        let explicit = parse(r#"{"ai":{"baseUrl":"https://api.example.com/v1","model":"demo","panelPosition":"bottom"}}"#).unwrap();
+        let explicit = parse(r#"{"ai":{"baseUrl":"https://api.example.com/v1","model":"demo","panelPosition":"bottom","streamTimeoutMinutes":35}}"#).unwrap();
         assert_eq!(explicit.ai.base_url, "https://api.example.com/v1");
         assert_eq!(explicit.ai.model, "demo");
         assert_eq!(explicit.ai.panel_position, AiPanelPosition::Bottom);
         assert!(parse(r#"{"ai":{"panelPosition":"left"}}"#).is_err());
         let serialized = serde_json::to_value(&explicit).unwrap();
         assert_eq!(serialized["ai"]["panelPosition"], "bottom");
+        assert_eq!(serialized["ai"]["streamTimeoutMinutes"], 35);
+        assert_eq!(
+            parse(&serialized.to_string())
+                .unwrap()
+                .ai
+                .stream_timeout_minutes,
+            35
+        );
+        assert!(parse(r#"{"ai":{"streamTimeoutMinutes":0}}"#).is_err());
         assert!(!serialized["ai"].as_object().unwrap().contains_key("apiKey"));
 
         let customized = parse(r#"{"ai":{"systemPrompt":"Use concise examples","activePreset":"diagnose","promptPresets":[{"id":"diagnose","name":"My diagnosis","prompt":"Inspect the error carefully"}]}}"#).unwrap();

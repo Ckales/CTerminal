@@ -3150,6 +3150,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    final timeout = find.byKey(const ValueKey('ai-stream-timeout'));
+    expect(tester.widget<TextField>(timeout).controller!.text, '20');
+    await tester.enterText(timeout, '35');
     expect(find.text('服务默认'), findsOneWidget);
     await tester.tap(find.text('服务默认'));
     await tester.pumpAndSettle();
@@ -3188,6 +3191,7 @@ void main() {
     final savedAi = (jsonDecode(api.savedConfigs.single) as Map)['ai'] as Map;
     expect(savedAi['systemPrompt'], 'persisted system prompt');
     expect(savedAi['reasoningEffort'], 'xhigh');
+    expect(savedAi['streamTimeoutMinutes'], 35);
     expect(savedAi['activePreset'], 'custom');
     expect(savedAi['promptPresets'], [
       {'id': 'custom', 'name': '我的预设', 'prompt': 'persisted preset prompt'},

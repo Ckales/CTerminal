@@ -17,9 +17,6 @@ use crate::secrets;
 mod cline;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_MESSAGES: usize = 100;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -296,8 +293,18 @@ where
         }
         on_event(event)
     };
+    let idle_timeout = Duration::from_secs(u64::from(settings.stream_timeout_minutes) * 60);
     let result = if cline_sdk {
-        cline::stream(&url, &api_key, &body, cancelled, tools_enabled, &mut guarded_event).await
+        cline::stream(
+            &url,
+            &api_key,
+            &body,
+            cancelled,
+            tools_enabled,
+            idle_timeout,
+            &mut guarded_event,
+        )
+        .await
     } else {
         send_stream_request_with_tools(
             &url,
@@ -305,6 +312,7 @@ where
             &body,
             cancelled,
             tools_enabled,
+            idle_timeout,
             &mut guarded_event,
         )
         .await
@@ -332,6 +340,7 @@ where
         body,
         cancelled,
         false,
+        Duration::from_secs(60),
         &mut |event| match event {
             ChatEvent::Delta(text) => on_delta(&text),
             ChatEvent::ToolCalls(_) | ChatEvent::Status(_) => true,
@@ -346,6 +355,7 @@ async fn send_stream_request_with_tools<F>(
     body: &str,
     cancelled: Arc<AtomicBool>,
     tools_enabled: bool,
+    idle_timeout: Duration,
     on_event: &mut F,
 ) -> Result<ChatStreamOutcome, String>
 where
@@ -369,7 +379,7 @@ where
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CONNECTION, "close")
             .body(payload.to_owned());
-        let response = tokio::time::timeout(HEADER_TIMEOUT, async {
+        let response = tokio::time::timeout(idle_timeout, async {
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(cancelled.clone()) => None,
@@ -423,7 +433,15 @@ where
         {
             return Err(tr("服务未返回 SSE 流式响应，请检查接口兼容性"));
         }
-        return read_sse(response, cancelled, tools_enabled, fallback.is_some(), on_event).await;
+        return read_sse(
+            response,
+            cancelled,
+            tools_enabled,
+            fallback.is_some(),
+            idle_timeout,
+            on_event,
+        )
+        .await;
     }
 }
 
@@ -594,6 +612,7 @@ async fn read_sse<F>(
     cancelled: Arc<AtomicBool>,
     tools_enabled: bool,
     responses_api: bool,
+    idle_timeout: Duration,
     on_event: &mut F,
 ) -> Result<ChatStreamOutcome, String>
 where
@@ -602,13 +621,11 @@ where
     let mut decoder = SseDecoder::default();
     let mut finish_reason: Option<String> = None;
     let mut tool_calls = HashMap::<usize, ToolCallFragments>::new();
-    let total_deadline = tokio::time::Instant::now() + STREAM_TOTAL_TIMEOUT;
     loop {
         let next = tokio::select! {
             biased;
             _ = wait_for_cancel(cancelled.clone()) => return Ok(ChatStreamOutcome::Cancelled),
-            _ = tokio::time::sleep_until(total_deadline) => return Err(tr("AI 请求超过总时限")),
-            chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, response.chunk()) => chunk,
+            chunk = tokio::time::timeout(idle_timeout, response.chunk()) => chunk,
         };
         let chunk = match next {
             Err(_) => return finish_or_timeout(finish_reason.as_deref()),
@@ -2277,6 +2294,7 @@ data: [DONE]
                 "{}",
                 Arc::new(AtomicBool::new(false)),
                 true,
+                Duration::from_secs(60),
                 &mut |event| {
                     if matches!(&event, ChatEvent::Delta(text) if text == "ready") {
                         notify_server.send(()).unwrap();
@@ -2399,6 +2417,27 @@ data: [DONE]
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn configured_stream_timeout_applies_to_headers_and_idle_body() {
+        for (send_headers, message) in [
+            (false, "等待 AI 响应头超时"),
+            (true, "AI 流式响应读取超时"),
+        ] {
+            let (endpoint, server) = stalled_stream_server(send_headers);
+            let result = test_runtime().block_on(send_stream_request_with_tools(
+                &endpoint,
+                "unit-test-key",
+                "{}",
+                Arc::new(AtomicBool::new(false)),
+                false,
+                Duration::from_millis(250),
+                &mut |_| panic!("the server sends no chat events"),
+            ));
+            assert_eq!(result, Err(tr(message)));
+            server.join().unwrap();
+        }
     }
 
     #[test]

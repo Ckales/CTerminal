@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-async function runWorker(port, request) {
+async function runWorker(port, request, onEvent = () => {}) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('worker.mjs', import.meta.url))], {
     stdio: ['pipe', 'pipe', 'ignore'],
   });
@@ -14,10 +15,43 @@ async function runWorker(port, request) {
     apiKey: 'unit-test-key',
     request,
   }));
-  let output = '';
-  for await (const chunk of child.stdout) output += chunk;
-  return output.trim().split('\n').map(JSON.parse);
+  const events = [];
+  for await (const line of createInterface({ input: child.stdout })) {
+    const event = JSON.parse(line);
+    onEvent(event);
+    if (event.kind !== 'activity') events.push(event);
+  }
+  return events;
 }
+
+test('upstream SSE comments report activity before the first visible text', { timeout: 5000 }, async (t) => {
+  let stream;
+  const server = createServer((request, response) => {
+    request.resume();
+    stream = response;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(': upstream heartbeat\n\n');
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  let activity = 0;
+  const events = await runWorker(server.address().port, {
+    model: 'gpt-4o',
+    messages: [{ role: 'user', content: 'Reply with a color.' }],
+  }, (event) => {
+    if (event.kind !== 'activity' || ++activity !== 2) return;
+    stream.end(
+      'data: {"id":"chatcmpl-example","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"Red"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-example","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+      'data: [DONE]\n\n',
+    );
+  });
+  assert.deepEqual(events, [{ kind: 'delta', text: 'Red' }, { kind: 'done' }]);
+});
 
 test('the catalog budget drops old turns and keeps the latest attached image', async () => {
   const requests = [];

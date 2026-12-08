@@ -30,6 +30,7 @@ class AiPage extends StatefulWidget {
 class _AiPageState extends State<AiPage> {
   late final TextEditingController _baseUrl;
   late final TextEditingController _model;
+  late final TextEditingController _streamTimeout;
   late final TextEditingController _apiKey;
   late final TextEditingController _systemPrompt;
   late final TextEditingController _presetName;
@@ -53,6 +54,9 @@ class _AiPageState extends State<AiPage> {
     final config = _aiConfig(app);
     _baseUrl = TextEditingController(text: config['baseUrl'] as String? ?? '');
     _model = TextEditingController(text: config['model'] as String? ?? '');
+    _streamTimeout = TextEditingController(
+      text: (config['streamTimeoutMinutes'] ?? 20).toString(),
+    );
     _reasoningEffort =
         config['reasoningEffort'] as String? ?? _serviceDefaultReasoningEffort;
     _apiKey = TextEditingController();
@@ -166,6 +170,11 @@ class _AiPageState extends State<AiPage> {
 
   Future<void> _save() async {
     if (_busy) return;
+    final timeout = int.tryParse(_streamTimeout.text.trim(), radix: 10);
+    if (timeout == null || timeout <= 0) {
+      setState(() => _error = tr('流式读取超时请输入正整数分钟'));
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -178,6 +187,7 @@ class _AiPageState extends State<AiPage> {
             config['ai'] as Map<String, dynamic>? ?? <String, dynamic>{};
         values['baseUrl'] = _baseUrl.text.trim();
         values['model'] = _model.text.trim();
+        values['streamTimeoutMinutes'] = timeout;
         if (_reasoningEffort == _serviceDefaultReasoningEffort) {
           values.remove('reasoningEffort');
         } else {
@@ -234,6 +244,7 @@ class _AiPageState extends State<AiPage> {
   void dispose() {
     _baseUrl.dispose();
     _model.dispose();
+    _streamTimeout.dispose();
     _apiKey.dispose();
     _systemPrompt.dispose();
     _presetName.dispose();
@@ -257,6 +268,7 @@ class _AiPageState extends State<AiPage> {
       required String key,
       String? hint,
       bool secret = false,
+      bool number = false,
     }) {
       final input = SizedBox(
         width: compact ? double.infinity : 300,
@@ -265,6 +277,7 @@ class _AiPageState extends State<AiPage> {
           controller: controller,
           enabled: !_busy,
           obscureText: secret,
+          keyboardType: number ? TextInputType.number : null,
           autocorrect: false,
           enableSuggestions: !secret,
           onChanged: onChanged,
@@ -501,6 +514,15 @@ class _AiPageState extends State<AiPage> {
                                     help: reasoningHelp,
                                     control: reasoningControl,
                                   ),
+                            field(
+                              label: '流式读取超时（分钟）',
+                              help: '等待首个响应或连续无新数据时的时限，默认 20 分钟',
+                              controller: _streamTimeout,
+                              key: 'ai-stream-timeout',
+                              onChanged: (_) => _markDirty(),
+                              number: true,
+                              compact: compact,
+                            ),
                             field(
                               label: 'API Key',
                               help: '密钥安全保存在系统凭据存储中，不会写入配置文件',

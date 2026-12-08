@@ -218,7 +218,9 @@ fn english(source: &str) -> Option<&'static str> {
         "对话历史仅支持 user 和 assistant 消息" => "Chat history supports only user and assistant messages",
         "等待 AI 响应头超时" => "Timed out waiting for AI response headers",
         "AI 请求已取消" => "The AI request was cancelled",
-        "AI 请求超过总时限" => "The AI request exceeded its total time limit",
+        "流式读取超时请输入正整数分钟" => {
+            "Enter a positive whole number of minutes for the streaming read timeout"
+        }
         "AI 流式响应读取超时" => "Timed out while reading the AI stream",
         "服务未返回 SSE 流式响应，请检查接口兼容性" => "The service did not return an SSE stream. Check API compatibility",
         "AI 服务在流中返回了错误" => "The AI service returned an error in the stream",

@@ -5,7 +5,7 @@ import FlutterMacOS
 /// 把标签栏画进标题栏：隐藏标题、透明标题栏、内容铺满整个窗口。
 /// 标题栏那一条的拖动默认被窗口服务器接管（标签页在这里拖不动），所以关掉 isMovable，
 /// 由 Dart 在空白处按下时调 startDrag，临时打开 isMovable 交给系统拖动。
-class MainFlutterWindow: NSWindow, NSWindowDelegate {
+class MainFlutterWindow: NSWindow, NSWindowDelegate, NSDraggingDestination {
   private var channel: FlutterMethodChannel?
   private var allowClose = false
   private var englishInputOnActivate = false
