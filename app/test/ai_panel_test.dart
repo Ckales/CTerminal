@@ -699,6 +699,81 @@ void main() {
     app.dispose();
   });
 
+  testWidgets('待确认修复可填入现有草稿，用户发送后才继续对话', (tester) async {
+    await mountWorkspace(tester);
+    final input = find.byKey(const ValueKey('ai-input'));
+    await tester.enterText(input, '排查并修复服务报错');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    await tester.enterText(input, '改动完成后检查服务状态。');
+
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'delta', text: '已定位问题。可以修正配置并验证服务状态。'),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    final waiting = find.text('等待确认 · 修复尚未完成');
+    expect(waiting, findsNothing);
+    api.chats.single.events.add(
+      const ai.AiChatEvent(kind: 'done', text: 'awaiting_repair_confirmation'),
+    );
+    await tester.pumpAndSettle();
+
+    expect(waiting, findsOneWidget);
+    expect(find.text('awaiting_repair_confirmation'), findsNothing);
+    final suggestion = find.text('填写继续修复');
+    await tester.tap(suggestion);
+    await tester.pumpAndSettle();
+    const draft = '改动完成后检查服务状态。\n\n请按刚才建议的方案继续修复，并验证结果。';
+    expect(tester.widget<TextField>(input).controller!.text, draft);
+    expect(api.chats, hasLength(1));
+    expect(waiting, findsOneWidget);
+
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect((jsonDecode(api.chats.last.messages) as List).last['content'], draft);
+    expect(api.chats, hasLength(2));
+    expect(waiting, findsNothing);
+    api.chats.last.events
+      ..add(const ai.AiChatEvent(kind: 'delta', text: '这是验证结果。'))
+      ..add(const ai.AiChatEvent(kind: 'done', text: ''));
+    await tester.pumpAndSettle();
+    expect(waiting, findsNothing);
+  });
+
+  testWidgets('历史会话恢复待确认修复，关闭提示仅清除待确认状态', (tester) async {
+    api.history = jsonEncode([
+      {
+        'id': 'pending-repair',
+        'title': '服务报错排查',
+        'messages': [
+          {'role': 'user', 'content': '排查服务报错'},
+          {'role': 'assistant', 'content': '修复配置需要你先确认。'},
+        ],
+        'draft': '我的草稿',
+        'awaitingRepairConfirmation': true,
+        'updatedAt': 1000,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('服务报错排查'));
+    await tester.pumpAndSettle();
+    final waiting = find.text('等待确认 · 修复尚未完成');
+    expect(waiting, findsOneWidget);
+
+    await tester.tap(find.byTooltip('暂不处理'));
+    await tester.pumpAndSettle();
+    expect(waiting, findsNothing);
+    expect(api.chats, isEmpty);
+    await app.saveState();
+    final record = (jsonDecode(api.history) as List).single as Map;
+    expect(record['awaitingRepairConfirmation'], isNull);
+    expect(record['draft'], '我的草稿');
+    expect(record['messages'], hasLength(2));
+  });
+
   testWidgets('图片可预览、保存为草稿并单独发送', (tester) async {
     const dataUrl =
         'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l0sAAAAASUVORK5CYII=';

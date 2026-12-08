@@ -64,6 +64,7 @@ pub async fn summarize(
         "",
         false,
         None,
+        crate::ai::ClinePurpose::Digest,
         |event| match event {
             crate::ai::ChatEvent::Delta(text) => {
                 output.push_str(&text);
@@ -84,6 +85,9 @@ pub async fn summarize(
             _ => unreachable!("purpose was validated before streaming"),
         },
         crate::ai::ChatStreamOutcome::Cancelled => Err("AI 摘要已取消".into()),
+        crate::ai::ChatStreamOutcome::AwaitingRepairConfirmation => {
+            unreachable!("digest streams do not request a repair confirmation")
+        }
     }
 }
 

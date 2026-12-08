@@ -164,6 +164,11 @@ const _english = <String, String>{
   '附加终端选区': 'Attach terminal selection',
   '请先在终端中选中要发送的文字': 'Select text in the terminal first',
   '描述你想完成的操作…': 'Describe what you want to do…',
+  '等待确认 · 修复尚未完成': 'Waiting for confirmation · Repair pending',
+  '填写继续修复': 'Draft a repair follow-up',
+  '暂不处理': 'Dismiss for now',
+  '请按刚才建议的方案继续修复，并验证结果。':
+      'Continue with the repair you recommended and verify the result.',
   '仅发送输入和附加内容': 'Sends your message and attachments only',
   '从一句话开始': 'Start with a question',
   '编写命令、解释报错，或一起分析终端输出。':

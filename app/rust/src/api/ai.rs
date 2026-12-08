@@ -8,6 +8,20 @@ pub struct AiChatEvent {
     pub text: String,
 }
 
+fn chat_completion(outcome: cterm_core::ai::ChatStreamOutcome) -> AiChatEvent {
+    use cterm_core::ai::ChatStreamOutcome;
+
+    let (kind, text) = match outcome {
+        ChatStreamOutcome::Completed => ("done", ""),
+        ChatStreamOutcome::AwaitingRepairConfirmation => ("done", "awaiting_repair_confirmation"),
+        ChatStreamOutcome::Cancelled => ("cancelled", ""),
+    };
+    AiChatEvent {
+        kind: kind.into(),
+        text: text.into(),
+    }
+}
+
 #[frb(sync)]
 pub fn ai_presets_defaults() -> String {
     serde_json::to_string(&cterm_core::config::default_ai_prompt_presets())
@@ -50,6 +64,7 @@ pub async fn ai_chat_stream(
         &context,
         false,
         None,
+        cterm_core::ai::ClinePurpose::Conversation,
         |event| match event {
             cterm_core::ai::ChatEvent::Delta(text) => sink
                 .add(AiChatEvent {
@@ -68,18 +83,8 @@ pub async fn ai_chat_stream(
     )
     .await;
     match result {
-        Ok(cterm_core::ai::ChatStreamOutcome::Completed) => {
-            let _ = sink.add(AiChatEvent {
-                kind: "done".into(),
-                text: String::new(),
-            });
-            Ok(())
-        }
-        Ok(cterm_core::ai::ChatStreamOutcome::Cancelled) => {
-            let _ = sink.add(AiChatEvent {
-                kind: "cancelled".into(),
-                text: String::new(),
-            });
+        Ok(outcome) => {
+            let _ = sink.add(chat_completion(outcome));
             Ok(())
         }
         Err(error) => {
@@ -231,6 +236,7 @@ pub async fn ai_agent_stream(
         &context,
         true,
         normalized_targets.as_deref(),
+        cterm_core::ai::ClinePurpose::Conversation,
         |event| {
             let (kind, text) = match event {
                 cterm_core::ai::ChatEvent::Status(text) => ("status", text),
@@ -247,14 +253,7 @@ pub async fn ai_agent_stream(
     .await;
     match result {
         Ok(outcome) => {
-            let kind = match outcome {
-                cterm_core::ai::ChatStreamOutcome::Completed => "done",
-                cterm_core::ai::ChatStreamOutcome::Cancelled => "cancelled",
-            };
-            let _ = sink.add(AiChatEvent {
-                kind: kind.into(),
-                text: String::new(),
-            });
+            let _ = sink.add(chat_completion(outcome));
             Ok(())
         }
         Err(error) => {

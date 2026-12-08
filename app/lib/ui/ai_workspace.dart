@@ -41,6 +41,7 @@ class _Conversation {
   final responseTimer = Stopwatch();
   String partial = '';
   String status = '';
+  bool awaitingRepairConfirmation = false;
   String? presetId;
   int? requestId;
   StreamSubscription<ai.AiChatEvent>? subscription;
@@ -164,6 +165,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       'presetId': chat.presetId,
       'autoExecute': chat.autoExecute,
       'partial': chat.partial,
+      if (chat.awaitingRepairConfirmation) 'awaitingRepairConfirmation': true,
       if (title is String) 'title': title,
     };
     if (previous != null) {
@@ -475,6 +477,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.handoff = '';
       chat.partial = '';
       chat.status = '';
+      chat.awaitingRepairConfirmation = false;
       chat.requestMessages = null;
     });
   }
@@ -591,6 +594,8 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         ..handoff = record['handoff'] as String? ?? ''
         ..memoryScope = (record['memoryScope'] as Map?)?.cast<String, dynamic>()
         ..autoExecute = record['autoExecute'] == true
+        ..awaitingRepairConfirmation =
+            record['awaitingRepairConfirmation'] == true
         ..presetId = record['presetId'] as String?;
       chat.draftImages.addAll(
         (record['draftImages'] as List?)?.whereType<String>() ?? const [],
@@ -643,7 +648,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           'elapsedMs': chat.responseTimer.elapsedMilliseconds,
         });
         chat.partial = '';
-        chat.status = text;
+        chat.awaitingRepairConfirmation =
+            text == 'awaiting_repair_confirmation';
+        chat.status = chat.awaitingRepairConfirmation ? '' : text;
       } else if (kind == 'cancelled') {
         chat.status = tr('已停止');
       } else {
@@ -985,6 +992,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.partial = '';
       chat.error = null;
       chat.status = '';
+      chat.awaitingRepairConfirmation = false;
       chat.pending = true;
       chat.requestTargets = targets;
       chat.memoryScope = null;
@@ -1602,6 +1610,26 @@ class _AiPanelState extends State<_AiPanel> {
     widget.onSend();
   }
 
+  void _updateDraft(String text) {
+    widget.chat.draft = text;
+    _canSend.value = widget.chat.canSend;
+    widget.onDraftChanged();
+  }
+
+  void _fillRepairDraft() {
+    final suggestion = tr('请按刚才建议的方案继续修复，并验证结果。');
+    final draft = _input.text.trimRight();
+    if (!draft.endsWith(suggestion)) {
+      final text = draft.trim().isEmpty ? suggestion : '$draft\n\n$suggestion';
+      _input.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      _updateDraft(text);
+    }
+    _focus.requestFocus();
+  }
+
   void _scrollToLatest() {
     if (!_scroll.hasClients || !_scroll.position.hasContentDimensions) return;
     final position = _scroll.position;
@@ -2117,6 +2145,7 @@ class _AiPanelState extends State<_AiPanel> {
                         : null,
                   ),
                 if (chat.toolCall != null && !chat.pending) _approvalCard(chat),
+                if (chat.awaitingRepairConfirmation) _repairFollowUp(chat),
                 if (chat.executing)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
@@ -2274,6 +2303,52 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
+  Widget _repairFollowUp(_Conversation chat) {
+    final colors = AppTheme.of(context);
+    return Container(
+      margin: const EdgeInsets.only(top: 4, bottom: 8),
+      padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: colors.surfaceRaised,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.pending_outlined, size: 15, color: colors.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    tr('等待确认 · 修复尚未完成'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              _button(Icons.close, tr('暂不处理'), () {
+                chat.awaitingRepairConfirmation = false;
+                widget.onChanged();
+              }),
+            ],
+          ),
+          TextButton.icon(
+            onPressed: _fillRepairDraft,
+            icon: const Icon(Icons.edit_outlined, size: 14),
+            label: Text(tr('填写继续修复')),
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _composer(_Conversation chat, bool configured) {
     final colors = AppTheme.of(context);
     return Column(
@@ -2367,11 +2442,7 @@ class _AiPanelState extends State<_AiPanel> {
                                       0,
                                     ),
                                   ),
-                                  onChanged: (value) {
-                                    chat.draft = value;
-                                    _canSend.value = chat.canSend;
-                                    widget.onDraftChanged();
-                                  },
+                                  onChanged: _updateDraft,
                                 ),
                               ),
                             ),

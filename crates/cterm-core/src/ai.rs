@@ -42,7 +42,13 @@ struct PreparedChat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatStreamOutcome {
     Completed,
+    AwaitingRepairConfirmation,
     Cancelled,
+}
+
+pub enum ClinePurpose {
+    Conversation,
+    Digest,
 }
 
 /// Events emitted by an agent-capable Chat Completions stream.
@@ -162,7 +168,7 @@ where
         terminal_context,
         false,
         None,
-        false,
+        None,
         |event| match event {
             ChatEvent::Delta(text) => on_delta(&text),
             ChatEvent::ToolCalls(_) | ChatEvent::Status(_) => true,
@@ -193,7 +199,7 @@ where
         terminal_context,
         tools_enabled,
         None,
-        false,
+        None,
         on_event,
     )
     .await
@@ -208,6 +214,7 @@ pub async fn stream_cline<F>(
     terminal_context: &str,
     tools_enabled: bool,
     targets_json: Option<&str>,
+    purpose: ClinePurpose,
     on_event: F,
 ) -> Result<ChatStreamOutcome, String>
 where
@@ -221,7 +228,7 @@ where
         terminal_context,
         tools_enabled,
         targets_json,
-        true,
+        Some(purpose),
         on_event,
     )
     .await
@@ -235,7 +242,7 @@ async fn stream_chat_inner<F>(
     terminal_context: &str,
     tools_enabled: bool,
     targets_json: Option<&str>,
-    cline_sdk: bool,
+    cline_purpose: Option<ClinePurpose>,
     mut on_event: F,
 ) -> Result<ChatStreamOutcome, String>
 where
@@ -258,6 +265,7 @@ where
     }
     let api_key = secrets::get(secrets::AI_API_KEY).ok_or_else(|| tr("请先设置 AI API key"))?;
     let targets = targets_json.map(parse_terminal_targets).transpose()?;
+    let cline_sdk = cline_purpose.is_some();
     let (url, body) = build_request_with_targets(
         settings,
         &api_key,
@@ -294,13 +302,14 @@ where
         on_event(event)
     };
     let idle_timeout = Duration::from_secs(u64::from(settings.stream_timeout_minutes) * 60);
-    let result = if cline_sdk {
+    let result = if let Some(purpose) = cline_purpose {
         cline::stream(
             &url,
             &api_key,
             &body,
             cancelled,
             tools_enabled,
+            purpose,
             idle_timeout,
             &mut guarded_event,
         )

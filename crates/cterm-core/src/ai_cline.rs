@@ -8,6 +8,18 @@ use super::*;
 
 const WORKER_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 const ACTIVITY_LINE: &[u8] = b"{\"kind\":\"activity\"}\n";
+const REPAIR_CONFIRMATION_MARKER: &str = "[[CTERMINAL_AWAITING_REPAIR_CONFIRMATION]]";
+
+fn repair_follow_up_prompt() -> String {
+    format!(
+        "\n\n修复进度：定位原因后，按用户任务决定下一步。用户已要求修复时，继续推进授权范围内的修复并验证。\
+         需要批准某条终端命令时，使用现有工具确认流程。\
+         如果修复仍有待办，而且必须先请用户决定是否继续或确认修复方向，在回复第一行单独输出 {REPAIR_CONFIRMATION_MARKER}，\
+         正文写明已完成的排查、尚未完成的修复、推荐的下一步以及需要用户做出的决定。\
+         仅要求诊断且无需确认后续修复、修复已完成、尚缺现场信息或具体命令已提交确认时，省略此标记。\
+         清楚写明实际做了哪些修改和验证。"
+    )
+}
 
 #[path = "cline_runtime.rs"]
 mod runtime;
@@ -18,6 +30,7 @@ pub(super) async fn stream<F>(
     body: &str,
     cancelled: Arc<AtomicBool>,
     tools_enabled: bool,
+    purpose: ClinePurpose,
     idle_timeout: Duration,
     on_event: &mut F,
 ) -> Result<ChatStreamOutcome, String>
@@ -38,7 +51,13 @@ where
     if !node.is_file() || !worker.is_file() {
         return Err(tr("找不到 Cline SDK 运行环境"));
     }
-    let request: Value = serde_json::from_str(body).map_err(|_| tr("无法构造 AI 请求"))?;
+    let mut request: Value = serde_json::from_str(body).map_err(|_| tr("无法构造 AI 请求"))?;
+    let follow_up = matches!(purpose, ClinePurpose::Conversation);
+    if follow_up {
+        let system = &mut request["messages"][0]["content"];
+        let prompt = system.as_str().ok_or_else(|| tr("无法构造 AI 请求"))?;
+        *system = Value::String(format!("{prompt}{}", repair_follow_up_prompt()));
+    }
     let input = json!({ "url": url, "apiKey": api_key, "request": request }).to_string();
     let mut command = runtime::background_command(node);
     command
@@ -68,6 +87,7 @@ where
         api_key,
         cancelled,
         tools_enabled,
+        follow_up,
         idle_timeout,
         on_event,
     )
@@ -79,6 +99,7 @@ async fn read_events<R, F>(
     api_key: &str,
     cancelled: Arc<AtomicBool>,
     tools_enabled: bool,
+    follow_up: bool,
     idle_timeout: Duration,
     on_event: &mut F,
 ) -> Result<ChatStreamOutcome, String>
@@ -89,6 +110,8 @@ where
     let mut buffer = Vec::new();
     let mut response_bytes = 0;
     let mut last_status = None;
+    let mut first_line = follow_up.then(String::new);
+    let mut awaiting_repair = false;
     loop {
         buffer.clear();
         let max_event_bytes = (MAX_SSE_BYTES - response_bytes + 1).max(ACTIVITY_LINE.len()) as u64;
@@ -113,12 +136,41 @@ where
         }
         let event: Value =
             serde_json::from_slice(&buffer).map_err(|_| tr("AI 流式响应格式无法识别"))?;
-        match event["kind"].as_str() {
+        let kind = event["kind"].as_str();
+        if matches!(kind, Some("tool" | "done")) {
+            if let Some(header) = first_line.take() {
+                if !header.is_empty()
+                    && header.trim_end_matches('\r') != REPAIR_CONFIRMATION_MARKER
+                    && !on_event(ChatEvent::Delta(header))
+                {
+                    return Ok(ChatStreamOutcome::Cancelled);
+                }
+            }
+        }
+        match kind {
             Some("delta") => {
                 let text = event["text"]
                     .as_str()
                     .ok_or_else(|| tr("AI 流式响应格式无法识别"))?;
-                if !on_event(ChatEvent::Delta(text.to_owned())) {
+                let text = if let Some(header) = first_line.as_mut() {
+                    header.push_str(text);
+                    if let Some(newline) = header.find('\n') {
+                        awaiting_repair =
+                            header[..newline].trim_end_matches('\r') == REPAIR_CONFIRMATION_MARKER;
+                        if awaiting_repair {
+                            header.drain(..=newline);
+                        }
+                    } else if REPAIR_CONFIRMATION_MARKER.starts_with(header.as_str())
+                        || header.strip_suffix('\r') == Some(REPAIR_CONFIRMATION_MARKER)
+                    {
+                        // A marker may be split across model deltas.
+                        continue;
+                    }
+                    first_line.take().unwrap()
+                } else {
+                    text.to_owned()
+                };
+                if !text.is_empty() && !on_event(ChatEvent::Delta(text)) {
                     return Ok(ChatStreamOutcome::Cancelled);
                 }
             }
@@ -136,7 +188,13 @@ where
                     on_event,
                 );
             }
-            Some("done") => return Ok(ChatStreamOutcome::Completed),
+            Some("done") => {
+                return Ok(if awaiting_repair {
+                    ChatStreamOutcome::AwaitingRepairConfirmation
+                } else {
+                    ChatStreamOutcome::Completed
+                });
+            }
             Some("invalid_tool") => return Err(tr("AI 工具调用格式无效")),
             Some("context_overflow") => {
                 return Err(tr("AI 请求超过模型上下文限制，请缩短当前消息或减少附件"));
@@ -179,6 +237,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_split_repair_marker_is_only_used_on_completed_conversations() {
+        let marker = REPAIR_CONFIRMATION_MARKER;
+        let model_output = [
+            json!({"kind": "delta", "text": &marker[..12]}),
+            json!({"kind": "delta", "text": format!("{}\r", &marker[12..])}),
+            json!({"kind": "delta", "text": "\nThe repair is pending."}),
+        ];
+        for (follow_up, ending, expected_outcome, expected_text) in [
+            (
+                true,
+                "done",
+                Ok(ChatStreamOutcome::AwaitingRepairConfirmation),
+                "The repair is pending.".into(),
+            ),
+            (
+                false,
+                "done",
+                Ok(ChatStreamOutcome::Completed),
+                format!("{marker}\r\nThe repair is pending."),
+            ),
+            (
+                true,
+                "error",
+                Err(tr("Cline SDK 请求失败，请查看日志")),
+                "The repair is pending.".into(),
+            ),
+        ] {
+            let frames = model_output
+                .iter()
+                .chain(&[json!({"kind": ending})])
+                .map(|frame| format!("{frame}\n"))
+                .collect::<String>();
+            let mut text = String::new();
+            let outcome = read_events(
+                frames.as_bytes(),
+                "unit-test-key",
+                Arc::new(AtomicBool::new(false)),
+                false,
+                follow_up,
+                Duration::from_secs(1),
+                &mut |event| {
+                    if let ChatEvent::Delta(delta) = event {
+                        text.push_str(&delta);
+                    }
+                    true
+                },
+            )
+            .await;
+            assert_eq!(outcome, expected_outcome);
+            assert_eq!(text, expected_text);
+        }
+    }
+
+    #[tokio::test]
     async fn upstream_activity_keeps_the_stream_alive_without_visible_text() {
         let idle_timeout = Duration::from_millis(300);
         let (mut worker, host) = tokio::io::duplex(1024);
@@ -203,6 +315,7 @@ mod tests {
                 "unit-test-key",
                 Arc::new(AtomicBool::new(false)),
                 false,
+                false,
                 idle_timeout,
                 &mut collect,
             ),
@@ -220,6 +333,7 @@ mod tests {
             BufReader::new(host),
             "unit-test-key",
             Arc::new(AtomicBool::new(false)),
+            false,
             false,
             Duration::from_millis(20),
             &mut |_| panic!("activity is not a visible chat event"),
