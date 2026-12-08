@@ -21,6 +21,7 @@ sealed class AppTab {
   String color = '';
   /// 固定的标签页排在最左、标签栏里只显示图标，“关闭其他”不会关掉它，单独关闭要确认
   bool pinned = false;
+  bool _aiVisible = false;
 
   String get title;
 }
@@ -86,7 +87,17 @@ class AppState extends ChangeNotifier {
   Map<Hotkey, String> _hotkeys = {};
   double fontSizeDelta = 0;
   bool fullScreen = false;
-  bool aiVisible = false;
+  bool _aiVisibleWithoutTab = false;
+  bool get aiVisible => activeTab?._aiVisible ?? _aiVisibleWithoutTab;
+  set aiVisible(bool visible) {
+    final tab = activeTab;
+    if (tab == null) {
+      _aiVisibleWithoutTab = visible;
+    } else {
+      tab._aiVisible = visible;
+    }
+  }
+
   /// Registered by the AI panel so terminal rebuilds preserve its keyboard focus.
   /// `hasFocus` also covers a focused descendant such as an AI response selection.
   FocusNode? aiPanelFocus;

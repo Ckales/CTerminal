@@ -247,9 +247,9 @@ void main() {
     session.start(
       const terminal.TermSize(cols: 80, rows: 24, cellWidth: 8, cellHeight: 16),
     );
-    final approvalApp = AppState(config: _config(sample: true))
-      ..aiVisible = true;
+    final approvalApp = AppState(config: _config(sample: true));
     approvalApp.tabs.add(TerminalTab(session));
+    approvalApp.aiVisible = true;
     await tester.pumpWidget(
       _frame(approvalApp, AiWorkspace(child: _terminalExample())),
     );

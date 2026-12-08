@@ -96,6 +96,22 @@ void main() {
     await tester.tap(find.byTooltip('AI 助手'));
     await tester.pump();
     expect(app.aiVisible, isTrue);
+    final aiButton = find.byTooltip('AI 助手');
+    final openIcon = find.descendant(
+      of: aiButton,
+      matching: find.byIcon(Icons.chat_bubble),
+    );
+    final closedIcon = find.descendant(
+      of: aiButton,
+      matching: find.byIcon(Icons.chat_bubble_outline),
+    );
+    expect(openIcon, findsOneWidget);
+    app.selectTab(1);
+    await tester.pump();
+    expect(closedIcon, findsOneWidget);
+    app.selectTab(0);
+    await tester.pump(const Duration(seconds: 1));
+    expect(openIcon, findsOneWidget);
   });
 
   testWidgets('拖动设置按钮右侧的空白会启动窗口拖动', (tester) async {

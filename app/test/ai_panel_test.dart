@@ -1004,6 +1004,7 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 40));
     app.closeTab(app.tabs.first);
+    app.toggleAi();
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('历史会话'));
     await tester.pumpAndSettle();
@@ -1844,6 +1845,7 @@ void main() {
       'first draft',
     );
     app.selectTab(1);
+    app.toggleAi();
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),
@@ -2378,49 +2380,98 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('新对话继承上一会话的模式，切换标签和重开面板保留各自选择', (tester) async {
+  bool autoSelected(WidgetTester tester) =>
+      tester
+          .widget<Semantics>(
+            find
+                .descendant(
+                  of: find.byKey(const ValueKey('ai-mode-auto')),
+                  matching: find.byType(Semantics),
+                )
+                .last,
+          )
+          .properties
+          .selected ==
+      true;
+
+  testWidgets('各标签独立开关 AI 面板并保留会话模式，新对话继承模式', (tester) async {
     final first = _session('first');
     final second = _session('second');
     final app = await mountWorkspace(tester, sessions: [first, second]);
-    bool autoSelected() =>
-        tester
-            .widget<Semantics>(
-              find
-                  .descendant(
-                    of: find.byKey(const ValueKey('ai-mode-auto')),
-                    matching: find.byType(Semantics),
-                  )
-                  .last,
-            )
-            .properties
-            .selected ==
-        true;
+    final panel = find.byKey(const ValueKey('ai-dock-panel'));
     await tester.tap(find.byKey(const ValueKey('ai-mode-auto')));
     await tester.pump();
-    expect(autoSelected(), isTrue);
+    expect(autoSelected(tester), isTrue);
     app.selectTab(1);
     await tester.pumpAndSettle();
-    expect(autoSelected(), isFalse);
+    expect(panel, findsNothing);
+    app.toggleAi();
+    await tester.pumpAndSettle();
+    expect(autoSelected(tester), isFalse);
     app.selectTab(0);
     await tester.pumpAndSettle();
-    expect(autoSelected(), isTrue);
+    expect(autoSelected(tester), isTrue);
     app.toggleAi();
     await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    app.selectTab(1);
+    await tester.pumpAndSettle();
+    expect(autoSelected(tester), isFalse);
+    app.selectTab(0);
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
     app.toggleAi();
     await tester.pumpAndSettle();
-    expect(autoSelected(), isTrue);
+    expect(autoSelected(tester), isTrue);
 
     final newChat = find.byTooltip('新对话');
     await tester.tap(newChat);
     await tester.pumpAndSettle();
-    expect(autoSelected(), isTrue);
+    expect(autoSelected(tester), isTrue);
 
     await tester.tap(find.byKey(const ValueKey('ai-mode-ask')));
     await tester.pump();
     await tester.tap(newChat);
     await tester.pumpAndSettle();
-    expect(autoSelected(), isFalse);
+    expect(autoSelected(tester), isFalse);
     app.dispose();
+  });
+
+  testWidgets('历史会话重新加载时恢复各自的模式', (tester) async {
+    final app = await mountWorkspace(tester);
+    final input = find.byKey(const ValueKey('ai-input'));
+    await tester.tap(find.byKey(const ValueKey('ai-mode-auto')));
+    await tester.enterText(input, 'Auto conversation');
+    await tester.tap(find.byTooltip('新对话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ai-mode-ask')));
+    await tester.enterText(input, 'Ask conversation');
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+
+    api.history = jsonEncode([
+      ...jsonDecode(api.history) as List,
+      {
+        'id': 'legacy-no-mode',
+        'messages': [],
+        'draft': 'Legacy conversation',
+        'updatedAt': 1,
+      },
+    ]);
+    final reopenedApp = await mountWorkspace(tester);
+    for (final (title, auto) in [
+      ('Auto conversation', true),
+      ('Ask conversation', false),
+      ('Legacy conversation', false),
+    ]) {
+      await tester.tap(find.byTooltip('历史会话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(title));
+      await tester.pumpAndSettle();
+      expect(autoSelected(tester), auto, reason: title);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    reopenedApp.dispose();
   });
 
   testWidgets('ask 模式下模型判定为只读的命令仍需确认', (tester) async {
@@ -2509,6 +2560,7 @@ void main() {
     await app.split(SplitSide.bottom);
     final lower = tab.focused;
     app.focusPane(tab, upper);
+    app.toggleAi();
     await tester.pumpAndSettle();
 
     await tester.enterText(find.byKey(const ValueKey('ai-input')), 'question');
@@ -3065,6 +3117,7 @@ void main() {
     expect(api.chats.single.presetId, 'concise');
 
     app.selectTab(1);
+    app.toggleAi();
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('ai-input')),

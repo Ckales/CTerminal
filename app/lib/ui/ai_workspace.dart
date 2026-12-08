@@ -162,6 +162,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       if (chat.handoff.isNotEmpty) 'handoff': chat.handoff,
       if (chat.memoryScope != null) 'memoryScope': chat.memoryScope,
       'presetId': chat.presetId,
+      'autoExecute': chat.autoExecute,
       'partial': chat.partial,
       if (title is String) 'title': title,
     };
@@ -589,6 +590,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         ..context = record['context'] as String? ?? ''
         ..handoff = record['handoff'] as String? ?? ''
         ..memoryScope = (record['memoryScope'] as Map?)?.cast<String, dynamic>()
+        ..autoExecute = record['autoExecute'] == true
         ..presetId = record['presetId'] as String?;
       chat.draftImages.addAll(
         (record['draftImages'] as List?)?.whereType<String>() ?? const [],
