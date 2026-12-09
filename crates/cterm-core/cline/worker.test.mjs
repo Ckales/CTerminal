@@ -112,9 +112,12 @@ test('terminal reads stay serial through the Responses retry and continuation', 
     }
     const previousRead = body.input.find((item) => item.type === 'function_call_output');
     const terminalId = previousRead ? 2 : 1;
+    // A non-strict model may emit a numeric argument as text.
+    const scrollbackOffset = body.tools[0].strict === true ? 0 : '0';
     const item = {
       type: 'function_call', id: `fc_${terminalId}`, call_id: `read_${terminalId}`,
-      name: 'read_terminal_screen', arguments: JSON.stringify({ terminal_id: terminalId, scrollback_offset: 0 }),
+      name: 'read_terminal_screen',
+      arguments: JSON.stringify({ terminal_id: terminalId, scrollback_offset: scrollbackOffset }),
       status: 'completed',
     };
     const initialResponse = {
@@ -151,6 +154,7 @@ test('terminal reads stay serial through the Responses retry and continuation', 
           required: ['terminal_id', 'scrollback_offset'],
           additionalProperties: false,
         },
+        strict: true,
       } }],
     };
     for (const terminalId of [1, 2]) {
@@ -172,6 +176,8 @@ test('terminal reads stay serial through the Responses retry and continuation', 
       ['/v1/chat/completions', false],
       ['/v1/responses', false],
     ]);
+    assert.deepEqual(requests.map(({ body }) => body.tools[0].function?.strict ?? body.tools[0].strict),
+      [true, true, true, true]);
     assert.equal(requests[0].body.reasoning_effort, 'high');
     assert.equal(requests.at(-1).body.reasoning.effort, 'high');
     assert.equal(requests.at(-1).body.input.find((item) => item.type === 'function_call_output').call_id, 'read_1');

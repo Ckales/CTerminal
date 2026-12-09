@@ -12,13 +12,16 @@ fn chat_completion(outcome: cterm_core::ai::ChatStreamOutcome) -> AiChatEvent {
     use cterm_core::ai::ChatStreamOutcome;
 
     let (kind, text) = match outcome {
-        ChatStreamOutcome::Completed => ("done", ""),
-        ChatStreamOutcome::AwaitingRepairConfirmation => ("done", "awaiting_repair_confirmation"),
-        ChatStreamOutcome::Cancelled => ("cancelled", ""),
+        ChatStreamOutcome::Completed => ("done", String::new()),
+        ChatStreamOutcome::AwaitingRepairConfirmation(suggestions) => (
+            "repair_confirmation",
+            serde_json::to_string(&suggestions).expect("repair suggestions always serialize"),
+        ),
+        ChatStreamOutcome::Cancelled => ("cancelled", String::new()),
     };
     AiChatEvent {
         kind: kind.into(),
-        text: text.into(),
+        text,
     }
 }
 

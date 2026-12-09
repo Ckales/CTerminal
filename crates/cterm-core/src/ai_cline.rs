@@ -14,10 +14,25 @@ fn repair_follow_up_prompt() -> String {
     format!(
         "\n\n修复进度：定位原因后，按用户任务决定下一步。用户已要求修复时，继续推进授权范围内的修复并验证。\
          需要批准某条终端命令时，使用现有工具确认流程。\
-         如果修复仍有待办，而且必须先请用户决定是否继续或确认修复方向，在回复第一行单独输出 {REPAIR_CONFIRMATION_MARKER}，\
-         正文写明已完成的排查、尚未完成的修复、推荐的下一步以及需要用户做出的决定。\
+         如果修复仍有待办，而且必须先请用户决定是否继续或确认修复方向，回复第一行写 {REPAIR_CONFIRMATION_MARKER}，\
+         后接空格和一行 JSON 数组，再换行写正文。数组元素格式为 {{\"label\":\"按钮标题\",\"draft\":\"用户可发送的后续消息\"}}。\
+         按推荐顺序列出当前问题真正可选的下一步。标题用具体动词和对象，后续消息用用户口吻写清操作对象、改动范围和可行的验证方式。\
+         根据本轮事实生成标题和消息，语言跟随用户。只写有实际区别的选项，避免泛泛的「继续修复」、臆测和未经用户同意的授权。\
+         正文写明已完成的排查、尚未完成的修复和需要用户做出的决定。\
          仅要求诊断且无需确认后续修复、修复已完成、尚缺现场信息或具体命令已提交确认时，省略此标记。\
          清楚写明实际做了哪些修改和验证。"
+    )
+}
+
+fn repair_suggestions(header: &str) -> Option<Vec<RepairSuggestion>> {
+    let payload = header.strip_prefix(REPAIR_CONFIRMATION_MARKER)?.trim();
+    let options = serde_json::from_str::<Vec<Value>>(payload).unwrap_or_default();
+    Some(
+        options
+            .into_iter()
+            .filter_map(|option| serde_json::from_value::<RepairSuggestion>(option).ok())
+            .filter(|option| !option.label.trim().is_empty() && !option.draft.trim().is_empty())
+            .collect(),
     )
 }
 
@@ -111,7 +126,7 @@ where
     let mut response_bytes = 0;
     let mut last_status = None;
     let mut first_line = follow_up.then(String::new);
-    let mut awaiting_repair = false;
+    let mut awaiting_repair = None;
     loop {
         buffer.clear();
         let max_event_bytes = (MAX_SSE_BYTES - response_bytes + 1).max(ACTIVITY_LINE.len()) as u64;
@@ -140,7 +155,7 @@ where
         if matches!(kind, Some("tool" | "done")) {
             if let Some(header) = first_line.take() {
                 if !header.is_empty()
-                    && header.trim_end_matches('\r') != REPAIR_CONFIRMATION_MARKER
+                    && !header.starts_with(REPAIR_CONFIRMATION_MARKER)
                     && !on_event(ChatEvent::Delta(header))
                 {
                     return Ok(ChatStreamOutcome::Cancelled);
@@ -153,17 +168,17 @@ where
                     .as_str()
                     .ok_or_else(|| tr("AI 流式响应格式无法识别"))?;
                 let text = if let Some(header) = first_line.as_mut() {
+                    let newline = text.find('\n').map(|offset| header.len() + offset);
                     header.push_str(text);
-                    if let Some(newline) = header.find('\n') {
-                        awaiting_repair =
-                            header[..newline].trim_end_matches('\r') == REPAIR_CONFIRMATION_MARKER;
-                        if awaiting_repair {
+                    if let Some(newline) = newline {
+                        awaiting_repair = repair_suggestions(&header[..newline]);
+                        if awaiting_repair.is_some() {
                             header.drain(..=newline);
                         }
                     } else if REPAIR_CONFIRMATION_MARKER.starts_with(header.as_str())
-                        || header.strip_suffix('\r') == Some(REPAIR_CONFIRMATION_MARKER)
+                        || header.starts_with(REPAIR_CONFIRMATION_MARKER)
                     {
-                        // A marker may be split across model deltas.
+                        // Hold the metadata line through any split model deltas.
                         continue;
                     }
                     first_line.take().unwrap()
@@ -189,11 +204,10 @@ where
                 );
             }
             Some("done") => {
-                return Ok(if awaiting_repair {
-                    ChatStreamOutcome::AwaitingRepairConfirmation
-                } else {
-                    ChatStreamOutcome::Completed
-                });
+                return Ok(awaiting_repair.map_or(
+                    ChatStreamOutcome::Completed,
+                    ChatStreamOutcome::AwaitingRepairConfirmation,
+                ));
             }
             Some("invalid_tool") => return Err(tr("AI 工具调用格式无效")),
             Some("context_overflow") => {
@@ -239,23 +253,36 @@ mod tests {
     #[tokio::test]
     async fn a_split_repair_marker_is_only_used_on_completed_conversations() {
         let marker = REPAIR_CONFIRMATION_MARKER;
+        let suggestions = vec![
+            RepairSuggestion {
+                label: "Correct the config reference".into(),
+                draft: "Correct the broken service config reference and validate the config."
+                    .into(),
+            },
+            RepairSuggestion {
+                label: "Preview the rollback".into(),
+                draft: "Show the difference from the previous config before reverting it.".into(),
+            },
+        ];
+        let payload = serde_json::to_string(&suggestions).unwrap();
         let model_output = [
             json!({"kind": "delta", "text": &marker[..12]}),
-            json!({"kind": "delta", "text": format!("{}\r", &marker[12..])}),
+            json!({"kind": "delta", "text": format!("{} {}", &marker[12..], &payload[..12])}),
+            json!({"kind": "delta", "text": format!("{}\r", &payload[12..])}),
             json!({"kind": "delta", "text": "\nThe repair is pending."}),
         ];
         for (follow_up, ending, expected_outcome, expected_text) in [
             (
                 true,
                 "done",
-                Ok(ChatStreamOutcome::AwaitingRepairConfirmation),
+                Ok(ChatStreamOutcome::AwaitingRepairConfirmation(suggestions)),
                 "The repair is pending.".into(),
             ),
             (
                 false,
                 "done",
                 Ok(ChatStreamOutcome::Completed),
-                format!("{marker}\r\nThe repair is pending."),
+                format!("{marker} {payload}\r\nThe repair is pending."),
             ),
             (
                 true,
@@ -288,6 +315,26 @@ mod tests {
             assert_eq!(outcome, expected_outcome);
             assert_eq!(text, expected_text);
         }
+    }
+
+    #[test]
+    fn invalid_suggestions_do_not_replace_valid_model_options() {
+        let marker = REPAIR_CONFIRMATION_MARKER;
+        let payload = json!([
+            {"label": "empty", "draft": " "},
+            {"label": 1, "draft": "wrong type"},
+            {"label": "Check configuration", "draft": "Check the current configuration for missing references."}
+        ]);
+        assert_eq!(
+            repair_suggestions(&format!("{marker} {payload}")),
+            Some(vec![RepairSuggestion {
+                label: "Check configuration".into(),
+                draft: "Check the current configuration for missing references.".into(),
+            }])
+        );
+        assert_eq!(repair_suggestions(marker), Some(vec![]));
+        assert_eq!(repair_suggestions(&format!("{marker} {{")), Some(vec![]));
+        assert_eq!(repair_suggestions("Ordinary response"), None);
     }
 
     #[tokio::test]

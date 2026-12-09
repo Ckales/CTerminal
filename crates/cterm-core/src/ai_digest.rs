@@ -85,7 +85,7 @@ pub async fn summarize(
             _ => unreachable!("purpose was validated before streaming"),
         },
         crate::ai::ChatStreamOutcome::Cancelled => Err("AI 摘要已取消".into()),
-        crate::ai::ChatStreamOutcome::AwaitingRepairConfirmation => {
+        crate::ai::ChatStreamOutcome::AwaitingRepairConfirmation(_) => {
             unreachable!("digest streams do not request a repair confirmation")
         }
     }

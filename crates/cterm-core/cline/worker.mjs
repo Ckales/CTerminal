@@ -120,7 +120,9 @@ async function runTurn(baseUrl, apiKey, request, responses) {
   const providerId = responses ? 'openai-native' : 'openai-compatible';
   const initialMessages = toAgentMessages(request.messages);
   const hasImages = initialMessages.some((message) => message.content.some((part) => part.type === 'image'));
-  const tools = (request.tools ?? []).map(({ function: tool }) => ({
+  const requestedTools = request.tools ?? [];
+  const strictByTool = new Map(requestedTools.map(({ function: tool }) => [tool.name, tool.strict]));
+  const tools = requestedTools.map(({ function: tool }) => ({
     name: tool.name,
     description: tool.description,
     inputSchema: tool.parameters,
@@ -153,11 +155,18 @@ async function runTurn(baseUrl, apiKey, request, responses) {
       const address = new URL(input instanceof Request ? input.url : input);
       if (address.origin !== configuredOrigin) throw new Error('Unexpected AI service address.');
       const fetchOptions = { ...options, redirect: 'error', dispatcher };
-      // Preserve the host's tool setting after either SDK provider serializes its request.
-      if (tools.length > 0 && typeof request.parallel_tool_calls === 'boolean' &&
-          fetchOptions.method === 'POST' && typeof fetchOptions.body === 'string') {
+      // Preserve the host's tool settings after either SDK provider serializes its request.
+      if (tools.length > 0 && fetchOptions.method === 'POST' && typeof fetchOptions.body === 'string') {
         const body = JSON.parse(fetchOptions.body);
-        body.parallel_tool_calls = request.parallel_tool_calls;
+        if (typeof request.parallel_tool_calls === 'boolean') {
+          body.parallel_tool_calls = request.parallel_tool_calls;
+        }
+        for (const tool of body.tools ?? []) {
+          // Chat Completions nests the definition. Responses puts it on the tool itself.
+          const definition = tool.function ?? tool;
+          const strict = strictByTool.get(definition.name);
+          if (typeof strict === 'boolean') definition.strict = strict;
+        }
         fetchOptions.body = JSON.stringify(body);
       }
       const response = await fetch(input, fetchOptions);

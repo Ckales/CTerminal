@@ -39,11 +39,17 @@ struct PreparedChat {
     started: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatStreamOutcome {
     Completed,
-    AwaitingRepairConfirmation,
+    AwaitingRepairConfirmation(Vec<RepairSuggestion>),
     Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RepairSuggestion {
+    pub label: String,
+    pub draft: String,
 }
 
 pub enum ClinePurpose {

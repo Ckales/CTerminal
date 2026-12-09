@@ -699,7 +699,7 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('待确认修复可填入现有草稿，用户发送后才继续对话', (tester) async {
+  testWidgets('AI 修复建议可切换并填入现有草稿，用户发送后才继续对话', (tester) async {
     await mountWorkspace(tester);
     final input = find.byKey(const ValueKey('ai-input'));
     await tester.enterText(input, '排查并修复服务报错');
@@ -714,17 +714,23 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     final waiting = find.text('等待确认 · 修复尚未完成');
     expect(waiting, findsNothing);
-    api.chats.single.events.add(
-      const ai.AiChatEvent(kind: 'done', text: 'awaiting_repair_confirmation'),
-    );
+    api.chats.single.events.add(ai.AiChatEvent(
+      kind: 'repair_confirmation',
+      text: jsonEncode([
+        {'label': '修正配置引用', 'draft': '请修正配置中失效的引用，再运行配置检查。'},
+        {'label': '恢复上次配置', 'draft': '请先预览现有配置与上次配置的差异，再准备回退。'},
+      ]),
+    ));
     await tester.pumpAndSettle();
 
     expect(waiting, findsOneWidget);
-    expect(find.text('awaiting_repair_confirmation'), findsNothing);
-    final suggestion = find.text('填写继续修复');
-    await tester.tap(suggestion);
+    await tester.tap(find.text('修正配置引用'));
     await tester.pumpAndSettle();
-    const draft = '改动完成后检查服务状态。\n\n请按刚才建议的方案继续修复，并验证结果。';
+    expect(tester.widget<TextField>(input).controller!.text,
+        '改动完成后检查服务状态。\n\n请修正配置中失效的引用，再运行配置检查。');
+    await tester.tap(find.text('恢复上次配置'));
+    await tester.pumpAndSettle();
+    const draft = '改动完成后检查服务状态。\n\n请先预览现有配置与上次配置的差异，再准备回退。';
     expect(tester.widget<TextField>(input).controller!.text, draft);
     expect(api.chats, hasLength(1));
     expect(waiting, findsOneWidget);
@@ -752,6 +758,9 @@ void main() {
         ],
         'draft': '我的草稿',
         'awaitingRepairConfirmation': true,
+        'repairSuggestions': [
+          {'label': '补齐服务配置', 'draft': '请补齐缺失的服务配置后重新验证。'},
+        ],
         'updatedAt': 1000,
       },
     ]);
@@ -762,6 +771,7 @@ void main() {
     await tester.pumpAndSettle();
     final waiting = find.text('等待确认 · 修复尚未完成');
     expect(waiting, findsOneWidget);
+    expect(find.text('补齐服务配置'), findsOneWidget);
 
     await tester.tap(find.byTooltip('暂不处理'));
     await tester.pumpAndSettle();
@@ -770,6 +780,7 @@ void main() {
     await app.saveState();
     final record = (jsonDecode(api.history) as List).single as Map;
     expect(record['awaitingRepairConfirmation'], isNull);
+    expect(record['repairSuggestions'], isNull);
     expect(record['draft'], '我的草稿');
     expect(record['messages'], hasLength(2));
   });

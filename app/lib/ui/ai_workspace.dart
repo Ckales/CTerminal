@@ -21,6 +21,15 @@ import '../window_control.dart';
 
 typedef _AiTarget = ({int id, String label, int tab, Rect bounds});
 typedef _MemoryScope = Map<String, dynamic>;
+typedef _RepairSuggestion = ({String label, String draft});
+
+List<_RepairSuggestion> _readRepairSuggestions(Object? value) => [
+  if (value is List)
+    for (final item in value)
+      if (item case {'label': final String label, 'draft': final String draft})
+        if (label.trim().isNotEmpty && draft.trim().isNotEmpty)
+          (label: label.trim(), draft: draft.trim()),
+];
 
 Map _toolFunction(Map<String, dynamic> message) =>
     ((message['tool_calls'] as List).single as Map)['function'] as Map;
@@ -41,7 +50,7 @@ class _Conversation {
   final responseTimer = Stopwatch();
   String partial = '';
   String status = '';
-  bool awaitingRepairConfirmation = false;
+  List<_RepairSuggestion>? repairSuggestions;
   String? presetId;
   int? requestId;
   StreamSubscription<ai.AiChatEvent>? subscription;
@@ -165,7 +174,14 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       'presetId': chat.presetId,
       'autoExecute': chat.autoExecute,
       'partial': chat.partial,
-      if (chat.awaitingRepairConfirmation) 'awaitingRepairConfirmation': true,
+      if (chat.repairSuggestions case final suggestions?) ...{
+        'awaitingRepairConfirmation': true,
+        if (suggestions.isNotEmpty)
+          'repairSuggestions': [
+            for (final option in suggestions)
+              {'label': option.label, 'draft': option.draft},
+          ],
+      },
       if (title is String) 'title': title,
     };
     if (previous != null) {
@@ -477,7 +493,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.handoff = '';
       chat.partial = '';
       chat.status = '';
-      chat.awaitingRepairConfirmation = false;
+      chat.repairSuggestions = null;
       chat.requestMessages = null;
     });
   }
@@ -594,8 +610,9 @@ class _AiWorkspaceState extends State<AiWorkspace> {
         ..handoff = record['handoff'] as String? ?? ''
         ..memoryScope = (record['memoryScope'] as Map?)?.cast<String, dynamic>()
         ..autoExecute = record['autoExecute'] == true
-        ..awaitingRepairConfirmation =
-            record['awaitingRepairConfirmation'] == true
+        ..repairSuggestions = record['awaitingRepairConfirmation'] == true
+            ? _readRepairSuggestions(record['repairSuggestions'])
+            : null
         ..presetId = record['presetId'] as String?;
       chat.draftImages.addAll(
         (record['draftImages'] as List?)?.whereType<String>() ?? const [],
@@ -629,32 +646,43 @@ class _AiWorkspaceState extends State<AiWorkspace> {
   void _finish(_Conversation chat, int id, String kind, String text) {
     if (!mounted || chat.requestId != id) return;
     final subscription = chat.subscription;
-    final completedReply = kind == 'done' &&
+    final awaitingRepair = kind == 'repair_confirmation';
+    final done = kind == 'done' || awaitingRepair;
+    List<_RepairSuggestion>? suggestions;
+    if (awaitingRepair) {
+      try {
+        suggestions = _readRepairSuggestions(jsonDecode(text));
+      } on FormatException {
+        suggestions = const [];
+      }
+    }
+    final completedReply = done &&
         chat.toolCall == null &&
         chat.partial.trim().isNotEmpty;
     _changed(() {
       chat.pending = false;
       chat.requestId = null;
       chat.subscription = null;
-      if (kind != 'done') _discardPendingTool(chat);
-      if (kind != 'done' || chat.toolCall == null) chat.responseTimer.stop();
-      if (kind == 'done' && chat.toolCall != null) {
+      if (!done) _discardPendingTool(chat);
+      if (!done || chat.toolCall == null) chat.responseTimer.stop();
+      if (done && chat.toolCall != null) {
         chat.partial = '';
         chat.status = tr('等待确认执行');
-      } else if (kind == 'done' && chat.partial.trim().isNotEmpty) {
+      } else if (completedReply) {
         chat.messages.add({
           'role': 'assistant',
           'content': chat.partial,
           'elapsedMs': chat.responseTimer.elapsedMilliseconds,
         });
         chat.partial = '';
-        chat.awaitingRepairConfirmation =
-            text == 'awaiting_repair_confirmation';
-        chat.status = chat.awaitingRepairConfirmation ? '' : text;
+        chat.repairSuggestions = suggestions;
+        chat.status = awaitingRepair ? '' : text;
       } else if (kind == 'cancelled') {
         chat.status = tr('已停止');
       } else {
-        chat.error = text.isNotEmpty ? text : tr('AI 没有返回文本，请检查模型或重试。');
+        chat.error = text.isNotEmpty && !awaitingRepair
+            ? text
+            : tr('AI 没有返回文本，请检查模型或重试。');
       }
     });
     if (subscription != null) unawaited(subscription.cancel());
@@ -664,11 +692,11 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       final record = _history[chat.id];
       if (record != null) unawaited(_generateHistoryTitle(record));
     }
-    if (kind == 'done' && chat.error == null && chat.queuedMessages.isNotEmpty) {
+    if (done && chat.error == null && chat.queuedMessages.isNotEmpty) {
       _send(chat, queuedOnly: true);
       return;
     }
-    if (kind == 'done' && chat.toolCall != null) {
+    if (done && chat.toolCall != null) {
       final function = _toolFunction(chat.toolCall!);
       final argumentsJson = function['arguments'] as String;
       if (function['name'] == 'read_terminal_screen' ||
@@ -992,7 +1020,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       chat.partial = '';
       chat.error = null;
       chat.status = '';
-      chat.awaitingRepairConfirmation = false;
+      chat.repairSuggestions = null;
       chat.pending = true;
       chat.requestTargets = targets;
       chat.memoryScope = null;
@@ -1534,6 +1562,7 @@ class _AiPanelState extends State<_AiPanel> {
   final _focus = FocusNode();
   final _scroll = ScrollController(keepScrollOffset: false);
   final _canSend = ValueNotifier(false);
+  ({String before, String after})? _repairDraftEdit;
   late final _pasteAction = _AiPasteAction(_pasteClipboardImage);
   Timer? _copyTipTimer;
   String? _aiInputSource;
@@ -1575,7 +1604,10 @@ class _AiPanelState extends State<_AiPanel> {
         selection: TextSelection.collapsed(offset: widget.chat.draft.length),
       );
     }
-    if (oldWidget.chat != widget.chat) _followOutput = true;
+    if (oldWidget.chat != widget.chat) {
+      _followOutput = true;
+      _repairDraftEdit = null;
+    }
     if (_followOutput) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _followOutput) _scrollToLatest();
@@ -1616,17 +1648,17 @@ class _AiPanelState extends State<_AiPanel> {
     widget.onDraftChanged();
   }
 
-  void _fillRepairDraft() {
-    final suggestion = tr('请按刚才建议的方案继续修复，并验证结果。');
-    final draft = _input.text.trimRight();
-    if (!draft.endsWith(suggestion)) {
-      final text = draft.trim().isEmpty ? suggestion : '$draft\n\n$suggestion';
-      _input.value = TextEditingValue(
-        text: text,
-        selection: TextSelection.collapsed(offset: text.length),
-      );
-      _updateDraft(text);
-    }
+  void _fillRepairDraft(String suggestion) {
+    final edit = _repairDraftEdit;
+    final current = _input.text;
+    final draft = edit != null && current == edit.after ? edit.before : current;
+    final text = draft.trim().isEmpty ? suggestion : '$draft\n\n$suggestion';
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _repairDraftEdit = (before: draft, after: text);
+    _updateDraft(text);
     _focus.requestFocus();
   }
 
@@ -2145,7 +2177,8 @@ class _AiPanelState extends State<_AiPanel> {
                         : null,
                   ),
                 if (chat.toolCall != null && !chat.pending) _approvalCard(chat),
-                if (chat.awaitingRepairConfirmation) _repairFollowUp(chat),
+                if (chat.repairSuggestions case final suggestions?)
+                  _repairFollowUp(chat, suggestions),
                 if (chat.executing)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
@@ -2303,7 +2336,10 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
-  Widget _repairFollowUp(_Conversation chat) {
+  Widget _repairFollowUp(
+    _Conversation chat,
+    List<_RepairSuggestion> suggestions,
+  ) {
     final colors = AppTheme.of(context);
     return Container(
       margin: const EdgeInsets.only(top: 4, bottom: 8),
@@ -2333,17 +2369,26 @@ class _AiPanelState extends State<_AiPanel> {
                 ),
               ),
               _button(Icons.close, tr('暂不处理'), () {
-                chat.awaitingRepairConfirmation = false;
+                chat.repairSuggestions = null;
+                _repairDraftEdit = null;
                 widget.onChanged();
               }),
             ],
           ),
-          TextButton.icon(
-            onPressed: _fillRepairDraft,
-            icon: const Icon(Icons.edit_outlined, size: 14),
-            label: Text(tr('填写继续修复')),
-            style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-          ),
+          if (suggestions.isNotEmpty)
+            Wrap(
+              spacing: 6,
+              children: [
+                for (final option in suggestions)
+                  TextButton(
+                    onPressed: () => _fillRepairDraft(option.draft),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(option.label),
+                  ),
+              ],
+            ),
         ],
       ),
     );
@@ -2442,7 +2487,10 @@ class _AiPanelState extends State<_AiPanel> {
                                       0,
                                     ),
                                   ),
-                                  onChanged: _updateDraft,
+                                  onChanged: (text) {
+                                    _repairDraftEdit = null;
+                                    _updateDraft(text);
+                                  },
                                 ),
                               ),
                             ),
