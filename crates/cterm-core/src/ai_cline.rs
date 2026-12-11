@@ -10,18 +10,28 @@ const WORKER_INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 const ACTIVITY_LINE: &[u8] = b"{\"kind\":\"activity\"}\n";
 const REPAIR_CONFIRMATION_MARKER: &str = "[[CTERMINAL_AWAITING_REPAIR_CONFIRMATION]]";
 
-fn repair_follow_up_prompt() -> String {
-    format!(
-        "\n\n修复进度：定位原因后，按用户任务决定下一步。用户已要求修复时，继续推进授权范围内的修复并验证。\
-         需要批准某条终端命令时，使用现有工具确认流程。\
-         如果修复仍有待办，而且必须先请用户决定是否继续或确认修复方向，回复第一行写 {REPAIR_CONFIRMATION_MARKER}，\
-         后接空格和一行 JSON 数组，再换行写正文。数组元素格式为 {{\"label\":\"按钮标题\",\"draft\":\"用户可发送的后续消息\"}}。\
-         按推荐顺序列出当前问题真正可选的下一步。标题用具体动词和对象，后续消息用用户口吻写清操作对象、改动范围和可行的验证方式。\
-         根据本轮事实生成标题和消息，语言跟随用户。只写有实际区别的选项，避免泛泛的「继续修复」、臆测和未经用户同意的授权。\
-         正文写明已完成的排查、尚未完成的修复和需要用户做出的决定。\
-         仅要求诊断且无需确认后续修复、修复已完成、尚缺现场信息或具体命令已提交确认时，省略此标记。\
-         清楚写明实际做了哪些修改和验证。"
-    )
+/// 追加到系统提示：多步骤任务不中途停下，未完成时总是给出下一步建议。
+fn follow_up_prompt(tools_enabled: bool) -> String {
+    let mut prompt = String::from("\n\n任务推进：");
+    if tools_enabled {
+        prompt.push_str(concat!(
+            "用户的目标需要多个步骤时，完成一步就直接进行下一步，直到目标完成，",
+            "不要在步骤之间停下来汇报并等待用户说「继续」。完成下一步需要命令或终端内容时直接调用工具，",
+            "需要批准的命令由确认卡片交给用户批准，不要先用文字询问是否继续或是否需要你来处理。只在下列情况结束回复：",
+            "用户的目标已全部完成并验证；下一步只能由用户完成，例如在浏览器或本地编辑器中操作、提供只有用户知道的信息；",
+            "做法存在需要用户选择的差异；工具被拒绝、失败或缺少权限而无法继续。\n"
+        ));
+    }
+    prompt.push_str(&format!(
+        "下一步建议：结束回复前，判断用户的目标是否还有未完成的部分。只要还有，回复第一行必须单独写 {REPAIR_CONFIRMATION_MARKER}，\
+         后接一个空格和一行 JSON 数组，再换行写正文；目标已全部完成并验证时不写这一行。\
+         数组按推荐顺序列出 1 到 3 条用户可以直接发送的后续消息，格式为 {{\"label\":\"简短标题\",\"draft\":\"后续消息\"}}。\
+         第一条写按当前结论用户最应该发送的那条：由你继续处理时，写明要你做的操作和范围；\
+         需要用户提供信息或亲自操作时，写明提供或操作的内容，使你收到后能直接继续，不要只写「继续」。\
+         其余条目只在做法有实际区别时列出。语言跟随用户。\
+         正文写明已完成的内容、尚未完成的部分和下一步，区分已验证的事实与推测。"
+    ));
+    prompt
 }
 
 fn repair_suggestions(header: &str) -> Option<Vec<RepairSuggestion>> {
@@ -71,7 +81,7 @@ where
     if follow_up {
         let system = &mut request["messages"][0]["content"];
         let prompt = system.as_str().ok_or_else(|| tr("无法构造 AI 请求"))?;
-        *system = Value::String(format!("{prompt}{}", repair_follow_up_prompt()));
+        *system = Value::String(format!("{prompt}{}", follow_up_prompt(tools_enabled)));
     }
     let input = json!({ "url": url, "apiKey": api_key, "request": request }).to_string();
     let mut command = runtime::background_command(node);
@@ -249,6 +259,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_up_prompt_always_asks_for_next_steps_and_autonomy_only_with_tools() {
+        for tools_enabled in [true, false] {
+            let prompt = follow_up_prompt(tools_enabled);
+            assert!(prompt.contains(REPAIR_CONFIRMATION_MARKER));
+            assert!(prompt.contains("只要还有，回复第一行必须单独写"));
+            assert!(prompt.contains("目标已全部完成并验证时不写这一行"));
+            assert_eq!(
+                prompt.contains("直到目标完成，不要在步骤之间停下来"),
+                tools_enabled,
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_split_repair_marker_is_only_used_on_completed_conversations() {

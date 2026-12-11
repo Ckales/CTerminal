@@ -85,7 +85,6 @@ class SplitView extends StatelessWidget {
               key: ObjectKey(session),
               session: session,
               visible: visible,
-              paneCloseButton: closeButton,
               onClose: () {
                 app.focusPane(tab, session);
                 app.runAction('open-sftp');

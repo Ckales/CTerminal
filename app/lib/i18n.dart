@@ -84,6 +84,7 @@ const _english = <String, String>{
   '拒绝执行': 'Decline',
   '执行状态：{status}': 'Execution status: {status}',
   '命令退出码：{code}': 'Command exit code: {code}',
+  '命令执行记录': 'Command execution details',
 
   'Enter 发送 · Shift+Enter 换行 · 手动附加终端内容': 'Enter to send · Shift+Enter for a new line · Attach terminal context manually',
   '添加图片': 'Add image',
@@ -164,8 +165,12 @@ const _english = <String, String>{
   '附加终端选区': 'Attach terminal selection',
   '请先在终端中选中要发送的文字': 'Select text in the terminal first',
   '描述你想完成的操作…': 'Describe what you want to do…',
-  '等待确认 · 修复尚未完成': 'Waiting for confirmation · Repair pending',
-  '暂不处理': 'Dismiss for now',
+  'Tab 采纳建议 · Enter 发送 · Shift+Enter 换行':
+      'Tab to accept the suggestion · Enter to send · Shift+Enter for a new line',
+  'Tab 采纳建议，再按 Tab 切换 · Enter 发送 · Shift+Enter 换行':
+      'Tab to accept, Tab again to switch · Enter to send · Shift+Enter for a new line',
+  'Tab 切换建议 · Enter 发送 · Shift+Enter 换行':
+      'Tab to switch suggestions · Enter to send · Shift+Enter for a new line',
   '仅发送输入和附加内容': 'Sends your message and attachments only',
   '从一句话开始': 'Start with a question',
   '编写命令、解释报错，或一起分析终端输出。':

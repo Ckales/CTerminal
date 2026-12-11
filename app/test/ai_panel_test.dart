@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cterminal/app_state.dart';
+import 'package:cterminal/i18n.dart';
 import 'package:cterminal/pane_tree.dart';
 import 'package:cterminal/src/rust/api/ai.dart' as ai;
 import 'package:cterminal/src/rust/api/terminal.dart' as terminal;
@@ -20,6 +21,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, PointerScrollEvent;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -30,6 +32,7 @@ class _FakeApi extends Fake implements RustLibApi {
   String memory = '{"generation":0,"entries":[]}';
   int nextMemoryId = 1;
   bool failHistoryLoad = false;
+  String Function(String)? resumeHistory;
   Completer<String>? nextHistoryTitle;
   final memoryAppends = <({String scopeJson, String notesJson, BigInt generation})>[];
   final memoryDeletes = <String>[];
@@ -152,7 +155,7 @@ class _FakeApi extends Fake implements RustLibApi {
 
   @override
   String crateApiAiAiHistoryResume({required String messagesJson}) =>
-      messagesJson;
+      resumeHistory?.call(messagesJson) ?? messagesJson;
 
   bool hasApiKey = true;
   int nextRequestId = 100;
@@ -379,6 +382,25 @@ class _FakeApi extends Fake implements RustLibApi {
   }) => false;
 }
 
+/// 输入框实际绘制的内容，包含未采纳的灰色建议。
+String _renderedDraft(WidgetTester tester, Finder input) {
+  final controller = tester.widget<TextField>(input).controller;
+  return tester
+      .renderObject<RenderEditable>(
+        find.descendant(
+          of: find.byWidgetPredicate(
+            (widget) =>
+                widget is EditableText && widget.controller == controller,
+          ),
+          matching: find.byElementPredicate(
+            (element) => element.renderObject is RenderEditable,
+          ),
+        ),
+      )
+      .text!
+      .toPlainText();
+}
+
 Map<String, dynamic> _config({bool service = true}) => {
   'hotkeys': <String, dynamic>{},
   'application': <String, dynamic>{'englishInputOnActivate': false},
@@ -459,6 +481,7 @@ void main() {
     api.conversationDigests.clear();
     api.digestResponses.clear();
     api.failHistoryLoad = false;
+    api.resumeHistory = null;
     api.hasApiKey = true;
     api.chats.clear();
     api.agentChats.clear();
@@ -699,64 +722,83 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('AI 修复建议可切换并填入现有草稿，用户发送后才继续对话', (tester) async {
+  testWidgets('回复未完成时在输入框灰显下一步建议，Tab 采纳和切换，发送后才继续对话', (tester) async {
     await mountWorkspace(tester);
     final input = find.byKey(const ValueKey('ai-input'));
     await tester.enterText(input, '排查并修复服务报错');
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    await tester.enterText(input, '改动完成后检查服务状态。');
 
     api.chats.single.events.add(
-      const ai.AiChatEvent(kind: 'delta', text: '已定位问题。可以修正配置并验证服务状态。'),
+      const ai.AiChatEvent(kind: 'delta', text: '已定位问题。'),
     );
     await tester.pump(const Duration(milliseconds: 50));
-    final waiting = find.text('等待确认 · 修复尚未完成');
-    expect(waiting, findsNothing);
-    api.chats.single.events.add(ai.AiChatEvent(
-      kind: 'repair_confirmation',
-      text: jsonEncode([
-        {'label': '修正配置引用', 'draft': '请修正配置中失效的引用，再运行配置检查。'},
-        {'label': '恢复上次配置', 'draft': '请先预览现有配置与上次配置的差异，再准备回退。'},
-      ]),
-    ));
-    await tester.pumpAndSettle();
+    expect(_renderedDraft(tester, input), isEmpty);
 
-    expect(waiting, findsOneWidget);
-    await tester.tap(find.text('修正配置引用'));
+    const first = '请修正配置中失效的引用，再运行配置检查。';
+    const second = '请先预览现有配置与上次配置的差异，再准备回退。';
+    api.chats.single.events.add(
+      ai.AiChatEvent(
+        kind: 'repair_confirmation',
+        text: jsonEncode([
+          {'label': '修正配置引用', 'draft': first},
+          {'label': '恢复上次配置', 'draft': second},
+        ]),
+      ),
+    );
     await tester.pumpAndSettle();
-    expect(tester.widget<TextField>(input).controller!.text,
-        '改动完成后检查服务状态。\n\n请修正配置中失效的引用，再运行配置检查。');
-    await tester.tap(find.text('恢复上次配置'));
+    final controller = tester.widget<TextField>(input).controller!;
+
+    expect(_renderedDraft(tester, input), first);
+    expect(controller.text, isEmpty);
+    expect(find.text('Tab 采纳建议，再按 Tab 切换 · Enter 发送 · Shift+Enter 换行'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pumpAndSettle();
-    const draft = '改动完成后检查服务状态。\n\n请先预览现有配置与上次配置的差异，再准备回退。';
-    expect(tester.widget<TextField>(input).controller!.text, draft);
+    expect(controller.text, first);
+    expect(_renderedDraft(tester, input), first);
+    expect(find.text('Tab 切换建议 · Enter 发送 · Shift+Enter 换行'), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(controller.text, second);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(controller.text, first);
+
     expect(api.chats, hasLength(1));
-    expect(waiting, findsOneWidget);
-
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    expect((jsonDecode(api.chats.last.messages) as List).last['content'], draft);
+    expect((jsonDecode(api.chats.last.messages) as List).last['content'], first);
     expect(api.chats, hasLength(2));
-    expect(waiting, findsNothing);
+    expect(
+      find.text('Enter 发送 · Shift+Enter 换行 · 手动附加终端内容'),
+      findsOneWidget,
+    );
+
     api.chats.last.events
       ..add(const ai.AiChatEvent(kind: 'delta', text: '这是验证结果。'))
       ..add(const ai.AiChatEvent(kind: 'done', text: ''));
     await tester.pumpAndSettle();
-    expect(waiting, findsNothing);
+    expect(_renderedDraft(tester, input), isEmpty);
+    expect(
+      tester.widget<TextField>(input).decoration!.hintText,
+      tr('描述你想完成的操作…'),
+    );
   });
 
-  testWidgets('历史会话恢复待确认修复，关闭提示仅清除待确认状态', (tester) async {
+  testWidgets('历史会话恢复下一步建议，自己输入时不显示，发送时清除', (tester) async {
     api.history = jsonEncode([
       {
         'id': 'pending-repair',
         'title': '服务报错排查',
         'messages': [
           {'role': 'user', 'content': '排查服务报错'},
-          {'role': 'assistant', 'content': '修复配置需要你先确认。'},
+          {'role': 'assistant', 'content': '服务配置缺失，尚未处理。'},
         ],
-        'draft': '我的草稿',
+        'draft': '',
         'awaitingRepairConfirmation': true,
         'repairSuggestions': [
           {'label': '补齐服务配置', 'draft': '请补齐缺失的服务配置后重新验证。'},
@@ -769,20 +811,36 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('服务报错排查'));
     await tester.pumpAndSettle();
-    final waiting = find.text('等待确认 · 修复尚未完成');
-    expect(waiting, findsOneWidget);
-    expect(find.text('补齐服务配置'), findsOneWidget);
-
-    await tester.tap(find.byTooltip('暂不处理'));
-    await tester.pumpAndSettle();
-    expect(waiting, findsNothing);
+    final input = find.byKey(const ValueKey('ai-input'));
+    const suggestion = '请补齐缺失的服务配置后重新验证。';
+    expect(_renderedDraft(tester, input), suggestion);
+    expect(find.text('Tab 采纳建议 · Enter 发送 · Shift+Enter 换行'), findsOneWidget);
     expect(api.chats, isEmpty);
+
+    await tester.enterText(input, '我自己来查');
+    await tester.pump();
+    expect(_renderedDraft(tester, input), '我自己来查');
+    await tester.enterText(input, '');
+    await tester.pump();
+    expect(_renderedDraft(tester, input), suggestion);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(input).controller!.text, suggestion);
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(api.chats, hasLength(1));
+    expect(
+      (jsonDecode(api.chats.single.messages) as List).last['content'],
+      suggestion,
+    );
+    expect(_renderedDraft(tester, input), isEmpty);
     await app.saveState();
     final record = (jsonDecode(api.history) as List).single as Map;
     expect(record['awaitingRepairConfirmation'], isNull);
     expect(record['repairSuggestions'], isNull);
-    expect(record['draft'], '我的草稿');
-    expect(record['messages'], hasLength(2));
+    expect(record['messages'], hasLength(3));
+    app.dispose();
   });
 
   testWidgets('图片可预览、保存为草稿并单独发送', (tester) async {
@@ -969,6 +1027,154 @@ void main() {
     app.dispose();
   });
 
+  testWidgets('归档工具结果在卡片内滚动，续聊时仍用文字提供旧记录', (tester) async {
+    final output = List.generate(40, (index) => 'Output line $index').join('\n');
+    final messages = [
+      {'role': 'user', 'content': 'Show directory'},
+      {
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [
+          {
+            'id': 'archived-call',
+            'type': 'function',
+            'function': {
+              'name': 'execute_terminal_command',
+              'arguments': '{"command":"pwd","description":"Show path"}',
+            },
+          },
+        ],
+      },
+      {
+        'role': 'tool',
+        'tool_call_id': 'archived-call',
+        'content': jsonEncode({
+          'status': 'completed',
+          'exitCode': 0,
+          'terminal': 'Example terminal',
+          'terminalId': 4,
+          'output': output,
+        }),
+      },
+    ];
+    final resumed = [
+      messages.first,
+      {'role': 'assistant', 'content': 'Command: pwd'},
+      {'role': 'assistant', 'content': 'Recorded command result:\n$output'},
+    ];
+    final resumeRequests = <Object?>[];
+    api.resumeHistory = (json) {
+      resumeRequests.add(jsonDecode(json));
+      return jsonEncode(resumed);
+    };
+    api.history = jsonEncode([
+      {
+        'id': 'archive',
+        'title': 'Tool archive',
+        'messages': messages,
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tool archive'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Show path'), findsOneWidget);
+    expect(find.text('pwd'), findsNothing);
+    expect(find.text(output), findsNothing);
+    await tester.tap(find.text('Show path'));
+    await tester.pumpAndSettle();
+    expect(find.text('pwd'), findsOneWidget);
+    final outputText = find.text(output);
+    final viewport = find.ancestor(
+      of: outputText,
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(find.text('命令退出码：0'), findsOneWidget);
+    expect(find.text('来源终端：Example terminal · #4'), findsOneWidget);
+    expect(
+      tester.getSize(viewport).height,
+      lessThan(tester.getSize(outputText).height),
+    );
+    final position = Scrollable.of(tester.element(outputText)).position;
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(viewport),
+        scrollDelta: const Offset(0, 120),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0));
+    expect(resumeRequests, isEmpty);
+    expect((jsonDecode(api.history) as List).single['messages'], messages);
+
+    await tester.enterText(find.byKey(const ValueKey('ai-input')), 'Continue');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(resumeRequests, [messages]);
+    expect(jsonDecode(api.chats.single.messages), [
+      ...resumed,
+      {'role': 'user', 'content': 'Continue'},
+    ]);
+    expect(api.toolExecutions, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    app.dispose();
+  });
+
+  testWidgets('已经保存为文字的旧命令按用途折叠，保留原始命令和结果', (tester) async {
+    final output = List.generate(40, (index) => 'Legacy line $index').join('\n');
+    const requestTitle = 'Command request (a recorded tool result follows; '
+        'the request alone does not establish success)';
+    const title = 'Recorded command result (status: completed) (exit code: 0)';
+    api.history = jsonEncode([
+      {
+        'id': 'legacy',
+        'title': 'Legacy archive',
+        'messages': [
+          {
+            'role': 'assistant',
+            'content': 'I will check.\n\n$requestTitle:\n'
+                'Command description: Print the working directory\n'
+                'Command: pwd\nprintf done',
+          },
+          {'role': 'assistant', 'content': '$title:\n$output'},
+        ],
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Legacy archive'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('I will check.', findRichText: true), findsOneWidget);
+    final summary = find.text('Print the working directory');
+    final outputText = find.text(output);
+    expect(summary, findsOneWidget);
+    expect(outputText, findsNothing);
+    expect(find.text('pwd\nprintf done'), findsNothing);
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    expect(find.text('pwd\nprintf done'), findsOneWidget);
+    final viewport = find.ancestor(
+      of: outputText,
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(find.text(title), findsOneWidget);
+    expect(
+      tester.getSize(viewport).height,
+      lessThan(tester.getSize(outputText).height),
+    );
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    expect(outputText, findsNothing);
+    app.dispose();
+  });
+
   testWidgets('打开长历史会话定位到末尾，上滚后可一键回到底部', (tester) async {
     api.history = jsonEncode([
       {
@@ -1102,7 +1308,7 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('终端关闭后迟到的执行结果仍写入历史', (tester) async {
+  testWidgets('终端关闭后迟到的执行结果显示在已打开的历史并保存', (tester) async {
     final session = _session('first');
     final app = await mountWorkspace(
       tester,
@@ -1121,6 +1327,12 @@ void main() {
     await tester.pump();
     app.closeTab(app.tabs.first);
     await tester.pump();
+    if (!app.aiVisible) app.toggleAi();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('inspect'));
+    await tester.pumpAndSettle();
     api.nextToolExecution!.complete(
       jsonEncode({
         'status': 'completed',
@@ -1129,6 +1341,12 @@ void main() {
       }),
     );
     await tester.pumpAndSettle();
+    expect(find.text('查看当前目录'), findsOneWidget);
+    expect(find.text('late output'), findsNothing);
+    await tester.tap(find.text('查看当前目录'));
+    await tester.pumpAndSettle();
+    expect(find.text('命令退出码：0'), findsOneWidget);
+    expect(find.text('late output'), findsOneWidget);
     final messages =
         (jsonDecode(api.history) as List).single['messages'] as List;
     expect(messages.last['role'], 'tool');
@@ -1538,6 +1756,164 @@ void main() {
       TargetPlatform.windows,
     }),
   );
+
+  testWidgets(
+    '跨轮拖选 AI 回复和用户追问后一次复制',
+    (tester) async {
+      final app = await mountWorkspace(tester);
+      final input = find.byKey(const ValueKey('ai-input'));
+      for (final (question, answer) in [
+        ('Explain this', 'First **reply**.'),
+        ('Can this be improved?', 'Second `reply`.'),
+      ]) {
+        await tester.enterText(input, question);
+        await tester.pump();
+        await tester.tap(find.byTooltip('发送'));
+        await tester.pump();
+        final events = api.chats.last.events;
+        events.add(ai.AiChatEvent(kind: 'delta', text: answer));
+        events.add(const ai.AiChatEvent(kind: 'done', text: ''));
+        await tester.pumpAndSettle();
+      }
+
+      final clipboard = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final first = tester.getRect(
+        find.text('First reply.', findRichText: true),
+      );
+      final question = tester.getCenter(find.text('Can this be improved?'));
+      final last = tester.getRect(
+        find.text('Second reply.', findRichText: true),
+      );
+      const selected = 'First reply.\n\nCan this be improved?\n\nSecond reply.';
+      for (final reverse in [false, true]) {
+        await app.updateConfig(
+          (config) => config['terminal']['copyOnSelect'] = reverse,
+        );
+        await tester.pumpAndSettle();
+        final start = first.centerLeft + const Offset(1, 0);
+        final end = last.centerRight - const Offset(1, 0);
+        final mouse = await tester.startGesture(
+          reverse ? end : start,
+          kind: PointerDeviceKind.mouse,
+        );
+        await mouse.moveTo(question);
+        await tester.pump();
+        await mouse.moveTo(reverse ? start : end);
+        await tester.pump();
+        expect(clipboard, isEmpty);
+        await mouse.up();
+        await tester.pump();
+
+        if (!reverse) {
+          expect(clipboard, isEmpty);
+          final modifier = defaultTargetPlatform == TargetPlatform.macOS
+              ? LogicalKeyboardKey.metaLeft
+              : LogicalKeyboardKey.controlLeft;
+          await tester.sendKeyDownEvent(modifier);
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+          await tester.sendKeyUpEvent(modifier);
+          await tester.pump();
+        }
+        expect(clipboard, [selected]);
+        clipboard.clear();
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
+  );
+
+  testWidgets('跨轮拖选时滚动离开起点仍保留已选中的消息', (tester) async {
+    final messages = [
+      for (var index = 1; index <= 20; index++) ...[
+        {'role': 'assistant', 'content': 'Reply $index'},
+        {'role': 'user', 'content': 'Question $index'},
+      ],
+      {'role': 'assistant', 'content': 'Final reply.'},
+    ];
+    api.history = jsonEncode([
+      {
+        'id': 'archive',
+        'title': 'Selection history',
+        'messages': messages,
+        'updatedAt': 1,
+      },
+    ]);
+    final app = await mountWorkspace(tester);
+    await app.updateConfig(
+      (config) => config['terminal']['copyOnSelect'] = true,
+    );
+    await tester.tap(find.byTooltip('历史会话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Selection history'));
+    await tester.pumpAndSettle();
+
+    final clipboard = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    final scrollable = find.descendant(
+      of: find.byType(SelectionArea),
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(scrollable).position;
+    final viewport = tester.getRect(scrollable);
+    final finalReply = tester.getRect(
+      find.text('Final reply.', findRichText: true),
+    );
+    final mouse = await tester.startGesture(
+      finalReply.centerRight - const Offset(1, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    final dragPoint = Offset(finalReply.left + 2, viewport.top + 30);
+    await mouse.moveTo(dragPoint);
+    await tester.pump();
+    for (var step = 0; step < 30 && position.pixels > 0; step++) {
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: dragPoint,
+          scrollDelta: const Offset(0, -200),
+        ),
+      );
+      await tester.pump();
+      await mouse.moveTo(dragPoint + Offset(0, step.isEven ? 1 : 0));
+      await tester.pump();
+    }
+    expect(position.pixels, 0);
+    final firstReply = tester.getRect(find.text('Reply 1', findRichText: true));
+    await mouse.moveTo(firstReply.centerLeft + const Offset(1, 0));
+    await tester.pump();
+    await mouse.up();
+    await tester.pump();
+
+    expect(clipboard, [
+      messages.map((message) => message['content']).join('\n\n'),
+    ]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
 
   testWidgets('AI 回复拖选完成后按现有设置自动复制', (tester) async {
     final app = await mountWorkspace(tester);
@@ -2286,6 +2662,17 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.agentChats, hasLength(2));
+    final summary = find.text('查看当前目录');
+    expect(summary, findsOneWidget);
+    expect(find.text('pwd'), findsNothing);
+    expect(find.text('/tmp/example'), findsNothing);
+    await tester.tap(summary);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('pwd'), findsOneWidget);
+    expect(find.text('/tmp/example'), findsOneWidget);
+    await tester.tap(summary);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('/tmp/example'), findsNothing);
     final continuedMessages =
         jsonDecode(api.agentChats.last.messages) as List<dynamic>;
     expect(
@@ -2965,6 +3352,10 @@ void main() {
       jsonDecode(toolResult['content'] as String),
       containsPair('terminal', 'admin'),
     );
+    expect(find.textContaining('admin output'), findsNothing);
+    await tester.tap(find.text('查看当前目录'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('来源终端：admin · #${admin.id}'), findsOneWidget);
     expect(find.textContaining('admin output'), findsOneWidget);
     app.dispose();
   });

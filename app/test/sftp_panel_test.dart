@@ -178,7 +178,7 @@ void main() {
     app.dispose();
   });
 
-  testWidgets('通过 SFTP 标题栏关闭窗格会释放正在打开的文件连接', (tester) async {
+  testWidgets('SFTP 标题栏仅提供收起按钮，收起时会释放正在打开的文件连接', (tester) async {
     final app = AppState(config: {'hotkeys': <String, dynamic>{}, 'application': {'englishInputOnActivate': true}});
     final session = TerminalSession(profile: {'id': 's', 'name': 'web', 'type': 'ssh', 'options': <String, dynamic>{}});
     final opening = Completer<int>();
@@ -195,20 +195,16 @@ void main() {
             if (!visible) return const SizedBox.shrink();
             return SftpPanel(
               session: session,
-              onClose: () {},
-              paneCloseButton: IconButton(
-                tooltip: '关闭窗格',
-                icon: const Icon(Icons.close),
-                onPressed: () => setState(() => visible = false),
-              ),
+              onClose: () => setState(() => visible = false),
             );
           })),
         ),
       ),
     ));
     expect(find.byTooltip('关闭 SFTP 文件面板'), findsOneWidget);
-    expect(find.byTooltip('关闭窗格'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭窗格'));
+    expect(find.byIcon(Icons.close), findsNothing);
+    expect(find.byIcon(Icons.chevron_right), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭 SFTP 文件面板'));
     await tester.pump();
     expect(find.byType(SftpPanel), findsNothing);
     opening.complete(8);

@@ -7,7 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
-    show MatrixUtils, ScrollDirection, SelectedContent;
+    show MatrixUtils, ScrollDirection, SelectedContent, SelectionStatus;
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
@@ -37,6 +37,8 @@ Map _toolFunction(Map<String, dynamic> message) =>
 class _Conversation {
   String id = DateTime.now().microsecondsSinceEpoch.toString();
   final messages = <Map<String, dynamic>>[];
+  // The restored prefix is displayed as recorded but sent to the model as text.
+  int archivedMessageCount = 0;
   final queuedMessages = <Map<String, dynamic>>[];
   String draft = '';
   final draftImages = <String>[];
@@ -487,6 +489,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     _changed(() {
       _forgetHistoryTitle(chat.id);
       chat.messages.clear();
+      chat.archivedMessageCount = 0;
       chat.queuedMessages.clear();
       chat.error = null;
       chat.context = '';
@@ -597,9 +600,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
     }
     final record = _history[id]!;
     try {
-      final messages = jsonDecode(
-        ai.aiHistoryResume(messagesJson: jsonEncode(record['messages'])),
-      ) as List;
+      final messages = record['messages'] as List;
       final chat = _Conversation()
         ..id = id
         ..messages.addAll(
@@ -627,6 +628,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       if (partial.isNotEmpty) {
         chat.messages.add({'role': 'assistant', 'content': partial});
       }
+      chat.archivedMessageCount = chat.messages.length;
       _changed(() => _historyChat = chat);
       unawaited(_generateHistoryTitle(record));
     } catch (error) {
@@ -945,6 +947,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       if (restarted) {
         _forgetHistoryTitle(chat.id);
         chat.messages.clear();
+        chat.archivedMessageCount = 0;
         chat.partial = '';
         chat.requestMessages = null;
       }
@@ -1042,13 +1045,24 @@ class _AiWorkspaceState extends State<AiWorkspace> {
       }
     });
     try {
-      final messagesJson = jsonEncode([
+      final archived = chat.archivedMessageCount;
+      final messages = [
         for (final message in chat.messages)
           if (message.containsKey('elapsedMs'))
             Map<String, dynamic>.of(message)..remove('elapsedMs')
           else
             message,
-      ]);
+      ];
+      final messagesJson = archived == 0
+          ? jsonEncode(messages)
+          : jsonEncode([
+              ...jsonDecode(
+                ai.aiHistoryResume(
+                  messagesJson: jsonEncode(messages.take(archived).toList()),
+                ),
+              ) as List,
+              ...messages.skip(archived),
+            ]);
       final id = ai.aiChatPrepare();
       chat.requestId = id;
       final stream = chat.terminalId == null && targets == null
@@ -1268,17 +1282,28 @@ class _AiWorkspaceState extends State<AiWorkspace> {
           'tool_call_id': callId,
           'content': result,
         };
-        (archived['messages'] as List).add(message);
+        final messages = archived['messages'] as List;
+        final requestIndex = messages.indexWhere(
+          (item) => (item['tool_calls'] as List?)?.firstOrNull?['id'] == callId,
+        );
+        messages.insert(
+          requestIndex < 0 ? messages.length : requestIndex + 1,
+          message,
+        );
         archived['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
-        if (_historyChat?.id == chat.id) {
-          final resumed = jsonDecode(
-            ai.aiHistoryResume(messagesJson: jsonEncode([message])),
-          ) as List;
-          _changed(
-            () => _historyChat!.messages.addAll(
-              resumed.map((m) => Map<String, dynamic>.from(m as Map)),
-            ),
-          );
+        final reopened = _historyChat;
+        if (reopened != null &&
+            reopened.id == chat.id &&
+            reopened.archivedMessageCount > 0) {
+          _changed(() {
+            final index =
+                requestIndex >= 0 && requestIndex < reopened.archivedMessageCount
+                ? requestIndex + 1
+                : reopened.archivedMessageCount;
+            reopened.messages.insert(index, message);
+            reopened.requestMessages?.insert(index, message);
+            reopened.archivedMessageCount++;
+          });
         }
         _saveHistory();
       }
@@ -1555,14 +1580,42 @@ class _AiPasteAction extends Action<PasteTextIntent> {
   }
 }
 
+/// 输入框为空时，把下一步建议接在光标后灰显；建议不属于输入内容。
+class _DraftController extends TextEditingController {
+  String suggestion = '';
+  Color? suggestionColor;
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final span = super.buildTextSpan(
+      context: context,
+      style: style,
+      withComposing: withComposing,
+    );
+    if (text.isNotEmpty || suggestion.isEmpty) return span;
+    return TextSpan(
+      style: style,
+      children: [
+        span,
+        TextSpan(text: suggestion, style: style?.copyWith(color: suggestionColor)),
+      ],
+    );
+  }
+}
+
 class _AiPanelState extends State<_AiPanel> {
   late final AppState _app;
-  final _input = TextEditingController();
+  final _input = _DraftController();
   final _panelFocus = FocusNode(debugLabel: 'ai-panel');
   final _focus = FocusNode();
   final _scroll = ScrollController(keepScrollOffset: false);
   final _canSend = ValueNotifier(false);
-  ({String before, String after})? _repairDraftEdit;
+  String? _appliedSuggestion;
+  int _suggestionIndex = 0;
   late final _pasteAction = _AiPasteAction(_pasteClipboardImage);
   Timer? _copyTipTimer;
   String? _aiInputSource;
@@ -1606,7 +1659,11 @@ class _AiPanelState extends State<_AiPanel> {
     }
     if (oldWidget.chat != widget.chat) {
       _followOutput = true;
-      _repairDraftEdit = null;
+      _appliedSuggestion = null;
+      _suggestionIndex = 0;
+    }
+    if (oldWidget.chat.repairSuggestions != widget.chat.repairSuggestions) {
+      _suggestionIndex = 0;
     }
     if (_followOutput) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1648,18 +1705,60 @@ class _AiPanelState extends State<_AiPanel> {
     widget.onDraftChanged();
   }
 
-  void _fillRepairDraft(String suggestion) {
-    final edit = _repairDraftEdit;
+  /// 输入框为空时灰显的下一步建议。
+  String get _suggestion {
+    final suggestions = widget.chat.repairSuggestions;
+    if (suggestions == null ||
+        suggestions.isEmpty ||
+        widget.chat.pending ||
+        _input.text.isNotEmpty) {
+      return '';
+    }
+    return suggestions[_suggestionIndex % suggestions.length].draft;
+  }
+
+  /// Tab 采纳灰色建议；输入框里仍是上一条已采纳的建议时，切换到下一条。
+  bool _acceptSuggestion() {
+    final suggestions = widget.chat.repairSuggestions;
+    if (suggestions == null ||
+        suggestions.isEmpty ||
+        widget.chat.pending ||
+        !_input.value.composing.isCollapsed) {
+      return false;
+    }
     final current = _input.text;
-    final draft = edit != null && current == edit.after ? edit.before : current;
-    final text = draft.trim().isEmpty ? suggestion : '$draft\n\n$suggestion';
+    if (current.isNotEmpty && current != _appliedSuggestion) return false;
+    if (current.isNotEmpty) {
+      _suggestionIndex = (_suggestionIndex + 1) % suggestions.length;
+    }
+    final text = suggestions[_suggestionIndex].draft;
     _input.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
     );
-    _repairDraftEdit = (before: draft, after: text);
+    _appliedSuggestion = text;
     _updateDraft(text);
     _focus.requestFocus();
+    return true;
+  }
+
+  String _composerHint() {
+    final suggestions = widget.chat.repairSuggestions;
+    if (suggestions != null &&
+        suggestions.isNotEmpty &&
+        !widget.chat.pending) {
+      if (_input.text.isEmpty) {
+        return tr(
+          suggestions.length > 1
+              ? 'Tab 采纳建议，再按 Tab 切换 · Enter 发送 · Shift+Enter 换行'
+              : 'Tab 采纳建议 · Enter 发送 · Shift+Enter 换行',
+        );
+      }
+      if (suggestions.length > 1 && _input.text == _appliedSuggestion) {
+        return tr('Tab 切换建议 · Enter 发送 · Shift+Enter 换行');
+      }
+    }
+    return tr('Enter 发送 · Shift+Enter 换行 · 手动附加终端内容');
   }
 
   void _scrollToLatest() {
@@ -1807,6 +1906,11 @@ class _AiPanelState extends State<_AiPanel> {
           } else {
             app.toggleAi();
           }
+          return KeyEventResult.handled;
+        }
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.tab &&
+            _acceptSuggestion()) {
           return KeyEventResult.handled;
         }
         if (event is KeyDownEvent &&
@@ -2166,45 +2270,40 @@ class _AiPanelState extends State<_AiPanel> {
               controller: _scroll,
               padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
               children: [
-                for (final message in chat.messages)
-                  _Message(
-                    key: ObjectKey(message),
-                    message: message,
-                    onCopy: _copyText,
-                    trailingAction:
-                        regenerateOnLastMessage && identical(message, lastMessage)
-                        ? regenerate
-                        : null,
-                  ),
-                if (chat.toolCall != null && !chat.pending) _approvalCard(chat),
-                if (chat.repairSuggestions case final suggestions?)
-                  _repairFollowUp(chat, suggestions),
+                ..._transcriptMessages(
+                  chat,
+                  trailingAction: regenerateOnLastMessage ? regenerate : null,
+                ),
+                if (chat.toolCall != null && !chat.pending)
+                  SelectionContainer.disabled(child: _approvalCard(chat)),
                 if (chat.executing)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Row(
-                      children: [
-                        const SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(strokeWidth: 1.5),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            chat.status,
-                            style: TextStyle(
-                              color: colors.textDim,
-                              fontSize: 12,
+                  SelectionContainer.disabled(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Row(
+                        children: [
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 1.5),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              chat.status,
+                              style: TextStyle(
+                                color: colors.textDim,
+                                fontSize: 12,
+                              ),
                             ),
                           ),
-                        ),
-                        if (chat.executingCallId != null)
-                          TextButton(
-                            onPressed: widget.onStop,
-                            child: Text(tr('停止命令')),
-                          ),
-                      ],
+                          if (chat.executingCallId != null)
+                            TextButton(
+                              onPressed: widget.onStop,
+                              child: Text(tr('停止命令')),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 if (chat.partial.isNotEmpty)
@@ -2216,64 +2315,72 @@ class _AiPanelState extends State<_AiPanel> {
                     trailingAction: regenerate,
                   ),
                 if (chat.status.isNotEmpty && !chat.executing && !chat.pending)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      chat.status,
-                      style: TextStyle(fontSize: 11, color: colors.textDim),
+                  SelectionContainer.disabled(
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        chat.status,
+                        style: TextStyle(fontSize: 11, color: colors.textDim),
+                      ),
                     ),
                   ),
                 if (chat.pending)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Row(
-                      children: [
-                        const SizedBox(
-                          width: 12,
-                          height: 12,
-                          child: CircularProgressIndicator(strokeWidth: 1.5),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          status,
-                          style: TextStyle(fontSize: 12, color: colors.textDim),
-                        ),
-                      ],
+                  SelectionContainer.disabled(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Row(
+                        children: [
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 1.5),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            status,
+                            style: TextStyle(fontSize: 12, color: colors.textDim),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 if (chat.error != null)
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: colors.danger.withValues(alpha: .08),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _aiSelectableText(
-                          chat.error!,
-                          style: TextStyle(fontSize: 12, color: colors.danger),
-                        ),
-                        TextButton(
-                          onPressed: chat.pending ? null : widget.onRetry,
-                          child: Text(
-                            tr(
-                              chat.presetId != chat.requestPreset
-                                  ? '按当前预设重新生成'
-                                  : '重试',
+                  SelectionContainer.disabled(
+                    child: Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: colors.danger.withValues(alpha: .08),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _aiSelectableText(
+                            chat.error!,
+                            style: TextStyle(fontSize: 12, color: colors.danger),
+                          ),
+                          TextButton(
+                            onPressed: chat.pending ? null : widget.onRetry,
+                            child: Text(
+                              tr(
+                                chat.presetId != chat.requestPreset
+                                    ? '按当前预设重新生成'
+                                    : '重试',
+                              ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 if (chat.queuedMessages.isNotEmpty) ...[
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Text(
-                      tr('待发送'),
-                      style: TextStyle(fontSize: 11, color: colors.textDim),
+                  SelectionContainer.disabled(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Text(
+                        tr('待发送'),
+                        style: TextStyle(fontSize: 11, color: colors.textDim),
+                      ),
                     ),
                   ),
                   for (final message in chat.queuedMessages)
@@ -2286,7 +2393,10 @@ class _AiPanelState extends State<_AiPanel> {
                 if (regenerate != null &&
                     !regenerateOnLastMessage &&
                     chat.partial.isEmpty)
-                  Align(alignment: Alignment.centerLeft, child: regenerate),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: SelectionContainer.disabled(child: regenerate),
+                  ),
               ],
             ),
           );
@@ -2297,7 +2407,12 @@ class _AiPanelState extends State<_AiPanel> {
           onNotification: _onTranscriptMetrics,
           child: DefaultSelectionStyle.merge(
             selectionColor: colors.isDark ? const Color(0xff365a9d) : null,
-            child: transcript,
+            child: empty
+                ? transcript
+                : _TranscriptSelection(
+                    key: ObjectKey(chat),
+                    child: transcript,
+                  ),
           ),
         ),
         if (busy || showLatestButton)
@@ -2333,64 +2448,6 @@ class _AiPanelState extends State<_AiPanel> {
             ),
           ),
       ],
-    );
-  }
-
-  Widget _repairFollowUp(
-    _Conversation chat,
-    List<_RepairSuggestion> suggestions,
-  ) {
-    final colors = AppTheme.of(context);
-    return Container(
-      margin: const EdgeInsets.only(top: 4, bottom: 8),
-      padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
-      decoration: BoxDecoration(
-        color: colors.surfaceRaised,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: colors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.pending_outlined, size: 15, color: colors.accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    tr('等待确认 · 修复尚未完成'),
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-              _button(Icons.close, tr('暂不处理'), () {
-                chat.repairSuggestions = null;
-                _repairDraftEdit = null;
-                widget.onChanged();
-              }),
-            ],
-          ),
-          if (suggestions.isNotEmpty)
-            Wrap(
-              spacing: 6,
-              children: [
-                for (final option in suggestions)
-                  TextButton(
-                    onPressed: () => _fillRepairDraft(option.draft),
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: Text(option.label),
-                  ),
-              ],
-            ),
-        ],
-      ),
     );
   }
 
@@ -2462,37 +2519,48 @@ class _AiPanelState extends State<_AiPanel> {
                           ),
                           SizedBox(
                             height: height,
-                            child: Actions(
-                              actions: {PasteTextIntent: _pasteAction},
-                              child: _AiCopyOnSelect(
-                                controller: _input,
-                                builder: (_) => TextField(
-                                  key: const ValueKey('ai-input'),
-                                  controller: _input,
-                                  focusNode: _focus,
-                                  enabled: true,
-                                  expands: true,
-                                  maxLines: null,
-                                  textAlignVertical: TextAlignVertical.top,
-                                  style: const TextStyle(fontSize: 13),
-                                  decoration: InputDecoration(
-                                    hintText: tr('描述你想完成的操作…'),
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    contentPadding: const EdgeInsets.fromLTRB(
-                                      12,
-                                      10,
-                                      12,
-                                      0,
+                            child: ListenableBuilder(
+                              listenable: _input,
+                              builder: (context, _) {
+                                _input
+                                  ..suggestion = _suggestion
+                                  ..suggestionColor = colors.textDim;
+                                return Actions(
+                                  actions: {PasteTextIntent: _pasteAction},
+                                  child: _AiCopyOnSelect(
+                                    controller: _input,
+                                    builder: (_) => TextField(
+                                      key: const ValueKey('ai-input'),
+                                      controller: _input,
+                                      focusNode: _focus,
+                                      enabled: true,
+                                      expands: true,
+                                      maxLines: null,
+                                      textAlignVertical: TextAlignVertical.top,
+                                      style: const TextStyle(fontSize: 13),
+                                      decoration: InputDecoration(
+                                        hintText: _suggestion.isEmpty
+                                            ? tr('描述你想完成的操作…')
+                                            : null,
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        contentPadding:
+                                            const EdgeInsets.fromLTRB(
+                                              12,
+                                              10,
+                                              12,
+                                              0,
+                                            ),
+                                      ),
+                                      onChanged: (text) {
+                                        _appliedSuggestion = null;
+                                        _updateDraft(text);
+                                      },
                                     ),
                                   ),
-                                  onChanged: (text) {
-                                    _repairDraftEdit = null;
-                                    _updateDraft(text);
-                                  },
-                                ),
-                              ),
+                                );
+                              },
                             ),
                           ),
                         ],
@@ -2513,11 +2581,17 @@ class _AiPanelState extends State<_AiPanel> {
                       ),
                       _button(Icons.image_outlined, tr('添加图片'), _attachImages),
                       Expanded(
-                        child: Text(
-                          tr('Enter 发送 · Shift+Enter 换行 · 手动附加终端内容'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 10, color: colors.textDim),
+                        child: ListenableBuilder(
+                          listenable: _input,
+                          builder: (context, _) => Text(
+                            _composerHint(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: colors.textDim,
+                            ),
+                          ),
                         ),
                       ),
                       if (chat.pending || chat.executingCallId != null)
@@ -2547,6 +2621,36 @@ class _AiPanelState extends State<_AiPanel> {
         ),
       ],
     );
+  }
+
+  Iterable<Widget> _transcriptMessages(
+    _Conversation chat, {
+    Widget? trailingAction,
+  }) sync* {
+    final messages = chat.messages;
+    for (var index = 0; index < messages.length; index++) {
+      final message = messages[index];
+      final archived = index < chat.archivedMessageCount;
+      final command = index + 1 < messages.length
+          ? _CommandRecord.fromPair(
+              message,
+              messages[index + 1],
+              archived: index + 1 < chat.archivedMessageCount,
+            )
+          : null;
+      yield _Message(
+        key: ObjectKey(message),
+        message: message,
+        archived: archived,
+        commandRecord: command,
+        onExpandCommand: command == null ? null : () => _followOutput = false,
+        onCopy: _copyText,
+        trailingAction: index == messages.length - (command == null ? 1 : 2)
+            ? trailingAction
+            : null,
+      );
+      if (command != null) index++;
+    }
   }
 
   Widget _draftImages(_Conversation chat) {
@@ -3065,16 +3169,140 @@ class _AiCopyOnSelectState extends State<_AiCopyOnSelect> {
   }
 }
 
+class _TranscriptSelection extends StatefulWidget {
+  const _TranscriptSelection({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_TranscriptSelection> createState() => _TranscriptSelectionState();
+}
+
+class _TranscriptSelectionState extends State<_TranscriptSelection> {
+  final _delegate = _TranscriptSelectionDelegate();
+
+  @override
+  void dispose() {
+    _delegate.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => _AiCopyOnSelect(
+    builder: (onSelection) => SelectionArea(
+      onSelectionChanged: onSelection == null
+          ? null
+          : (content) => onSelection(content?.plainText),
+      child: SelectionContainer(delegate: _delegate, child: widget.child),
+    ),
+  );
+}
+
+// Older versions also persisted the text produced by ai_history::resume.
+final _recordedResult = RegExp(
+  r'^(Recorded (?:command result|terminal screen|terminal input result)'
+  r'(?: \(target: [^\r\n]*\))?(?: \(status: [^\r\n]*\))?'
+  r'(?: \(exit code: -?\d+\))?):\n',
+);
+final _recordedRequest = RegExp(
+  r'(?:^|\n\n)((?:Command request \(a recorded tool result follows; '
+  r'the request alone does not establish success\)|'
+  r'Pending command request \(execution status is unknown; do not replay automatically\)|'
+  r'Terminal input request \(a recorded tool result follows\)|'
+  r'Pending terminal input request \(delivery is unknown; do not replay automatically\))):\n',
+);
+
+final _recordedCommand = RegExp(
+  r'^(?:Command description: ([\s\S]*?)\n)?Command: ',
+);
+
+class _CommandRecord {
+  const _CommandRecord({
+    required this.description,
+    required this.command,
+    required this.result,
+    this.archivedResult,
+  });
+
+  final String description;
+  final String command;
+  final Map<String, dynamic> result;
+  final RegExpMatch? archivedResult;
+
+  static _CommandRecord? fromPair(
+    Map<String, dynamic> request,
+    Map<String, dynamic> result, {
+    required bool archived,
+  }) {
+    if (request['role'] != 'assistant') return null;
+    final calls = request['tool_calls'];
+    if (calls case [
+      {
+        'id': final String id,
+        'function': {
+          'name': 'execute_terminal_command',
+          'arguments': final String arguments,
+        },
+      },
+    ]) {
+      if (result['role'] != 'tool' || result['tool_call_id'] != id) {
+        return null;
+      }
+      final args = jsonDecode(arguments) as Map;
+      if (args['command'] case final String command) {
+        return _CommandRecord(
+          description: args['description']?.toString() ?? '',
+          command: command,
+          result: result,
+        );
+      }
+      return null;
+    }
+
+    if (!archived ||
+        calls != null ||
+        result['role'] != 'assistant' ||
+        result['tool_calls'] != null) {
+      return null;
+    }
+    final resultText = result['content'] as String? ?? '';
+    if (!resultText.startsWith('Recorded command result')) return null;
+    final resultMatch = _recordedResult.firstMatch(resultText);
+    if (resultMatch == null) return null;
+    final requestText = request['content'] as String? ?? '';
+    final requestMatch = _recordedRequest.firstMatch(requestText);
+    if (requestMatch == null ||
+        !requestMatch[1]!.startsWith('Command request ')) {
+      return null;
+    }
+    final commandText = requestText.substring(requestMatch.end);
+    final commandMatch = _recordedCommand.firstMatch(commandText);
+    if (commandMatch == null) return null;
+    return _CommandRecord(
+      description: commandMatch[1] ?? '',
+      command: commandText.substring(commandMatch.end),
+      result: result,
+      archivedResult: resultMatch,
+    );
+  }
+}
+
 class _Message extends StatefulWidget {
   const _Message({
     super.key,
     required this.message,
     required this.onCopy,
+    this.archived = false,
+    this.commandRecord,
+    this.onExpandCommand,
     this.streaming = false,
     this.trailingAction,
   });
   final Map<String, dynamic> message;
   final ValueChanged<String> onCopy;
+  final bool archived;
+  final _CommandRecord? commandRecord;
+  final VoidCallback? onExpandCommand;
   final bool streaming;
   final Widget? trailingAction;
 
@@ -3082,28 +3310,64 @@ class _Message extends StatefulWidget {
   State<_Message> createState() => _MessageState();
 }
 
-class _MessageState extends State<_Message> {
+class _MessageState extends State<_Message>
+    with AutomaticKeepAliveClientMixin<_Message> {
   final _selection = _MessageSelectionDelegate();
 
   @override
+  bool get wantKeepAlive =>
+      _selection.value.status == SelectionStatus.uncollapsed;
+
+  @override
+  void initState() {
+    super.initState();
+    _selection.addListener(updateKeepAlive);
+  }
+
+  @override
   void dispose() {
+    _selection.removeListener(updateKeepAlive);
     _selection.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
+    return SelectionContainer(delegate: _selection, child: _messageBody(context));
+  }
+
+  Widget _messageBody(BuildContext context) {
     final colors = AppTheme.of(context);
     final message = widget.message;
     final user = message['role'] == 'user';
     if (message['role'] == 'tool') {
-      return _toolResult(context);
+      return _toolResult(context, message);
     }
     final reply = message['content'] as String? ?? '';
-    final canCopy = !user && !widget.streaming && reply.trim().isNotEmpty;
+    final archivedAssistant = widget.archived && message['role'] == 'assistant';
+    final recordedResult = archivedAssistant
+        ? _recordedResult.firstMatch(reply)
+        : null;
+    if (recordedResult != null) {
+      return _toolOutput(
+        context,
+        title: recordedResult[1]!,
+        output: reply.substring(recordedResult.end),
+        onCopy: () => widget.onCopy(reply),
+      );
+    }
+    final recordedRequest = archivedAssistant
+        ? _recordedRequest.firstMatch(reply)
+        : null;
+    final command = widget.commandRecord;
     final elapsedMs = message['elapsedMs'];
-    var content = reply;
-    if (message['tool_calls'] is List) {
+    var content = recordedRequest == null
+        ? reply
+        : reply.substring(0, recordedRequest.start);
+    final copyText = command == null ? reply : content;
+    final canCopy = !user && !widget.streaming && copyText.trim().isNotEmpty;
+    if (command == null && message['tool_calls'] is List) {
       final function = _toolFunction(message);
       final args = jsonDecode(function['arguments'] as String) as Map;
       if (function['name'] == 'read_terminal_screen') {
@@ -3115,7 +3379,26 @@ class _MessageState extends State<_Message> {
       }
     }
     final blocks = content.split('```');
-    final body = Container(
+    final archivedResult = command?.archivedResult;
+    final commandOutput = command == null
+        ? null
+        : archivedResult == null
+        ? _toolResult(context, command.result, command: command)
+        : _toolOutput(
+            context,
+            title: archivedResult[1]!,
+            output: archivedResult.input.substring(archivedResult.end),
+            command: command,
+            onCopy: () => widget.onCopy(archivedResult.input),
+          );
+    if (commandOutput != null &&
+        content.trim().isEmpty &&
+        (message['images'] as List?)?.isNotEmpty != true &&
+        elapsedMs is! int &&
+        widget.trailingAction == null) {
+      return commandOutput;
+    }
+    return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: EdgeInsets.all(user ? 10 : 0),
       decoration: user
@@ -3173,6 +3456,14 @@ class _MessageState extends State<_Message> {
                         blockSpacing: 8,
                       ),
                 ),
+          if (commandOutput != null)
+            commandOutput
+          else if (recordedRequest != null)
+            _toolOutput(
+              context,
+              title: recordedRequest[1]!,
+              output: reply.substring(recordedRequest.end),
+            ),
           if (message['images'] is List &&
               (message['images'] as List).isNotEmpty)
             Padding(
@@ -3206,7 +3497,7 @@ class _MessageState extends State<_Message> {
                   ?widget.trailingAction,
                   if (canCopy)
                     TextButton.icon(
-                      onPressed: () => widget.onCopy(reply),
+                      onPressed: () => widget.onCopy(copyText),
                       icon: const Icon(Icons.copy, size: 14),
                       label: Text(tr('复制输出')),
                     ),
@@ -3228,21 +3519,23 @@ class _MessageState extends State<_Message> {
         ],
       ),
     );
-    return _AiCopyOnSelect(
-      builder: (onSelection) => SelectionArea(
-        onSelectionChanged: onSelection == null
-            ? null
-            : (content) => onSelection(content?.plainText),
-        child: SelectionContainer(delegate: _selection, child: body),
-      ),
-    );
   }
 
-  Widget _toolResult(BuildContext context) {
-    final colors = AppTheme.of(context);
-    final result = jsonDecode(widget.message['content'] as String) as Map;
+  Widget _toolResult(
+    BuildContext context,
+    Map<String, dynamic> message, {
+    _CommandRecord? command,
+  }) {
+    final content = message['content'] as String;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(content);
+    } on FormatException {
+      // Older tool messages could store the output as plain text.
+    }
+    final result = decoded is Map ? decoded : {'output': content};
     final code = result['exitCode'];
-    final status = result['status'] as String? ?? 'unknown';
+    final status = result['status'];
     final terminal = result['terminal'];
     final terminalId = result['terminalId'];
     final statusText = switch (status) {
@@ -3252,47 +3545,102 @@ class _MessageState extends State<_Message> {
       'closed' => tr('终端已断开，执行结果未知'),
       _ => tr('执行结果未知'),
     };
+    return _toolOutput(
+      context,
+      title: switch (status) {
+        'screen' => tr('终端屏幕'),
+        'sent' => tr('已发送终端输入'),
+        _ => code == null
+            ? tr('执行状态：{status}', {'status': statusText})
+            : tr('命令退出码：{code}', {'code': code}),
+      },
+      subtitle: terminal is String
+          ? tr('来源终端：{terminal}', {
+              'terminal': terminalId is int
+                  ? '$terminal · #$terminalId'
+                  : terminal,
+            })
+          : null,
+      output: result['output'] is String ? result['output'] as String : content,
+      truncated: result['truncated'] == true,
+      command: command,
+    );
+  }
+
+  Widget _toolOutput(
+    BuildContext context, {
+    required String title,
+    required String output,
+    String? subtitle,
+    bool truncated = false,
+    _CommandRecord? command,
+    VoidCallback? onCopy,
+  }) {
+    final colors = AppTheme.of(context);
+    final headerStyle = TextStyle(fontSize: 11, color: colors.textDim);
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Material(
         color: colors.chrome,
         borderRadius: BorderRadius.circular(6),
         child: ExpansionTile(
-          initiallyExpanded: true,
+          initiallyExpanded: command == null,
+          onExpansionChanged: command == null
+              ? null
+              : (expanded) {
+                  if (expanded) widget.onExpandCommand?.call();
+                },
+          dense: command != null ? true : null,
           tilePadding: const EdgeInsets.symmetric(horizontal: 10),
-          title: Text(
-            switch (status) {
-              'screen' => tr('终端屏幕'),
-              'sent' => tr('已发送终端输入'),
-              _ => code == null
-                  ? tr('执行状态：{status}', {'status': statusText})
-                  : tr('命令退出码：{code}', {'code': code}),
-          }, style: TextStyle(fontSize: 11, color: colors.textDim)),
-          subtitle: terminal is String
-              ? Text(
-                  tr('来源终端：{terminal}', {
-                    'terminal': terminalId is int
-                        ? '$terminal · #$terminalId'
-                        : terminal,
-                  }),
-                  style: TextStyle(fontSize: 11, color: colors.textDim),
-                )
-              : null,
+          expandedCrossAxisAlignment: command == null
+              ? null
+              : CrossAxisAlignment.stretch,
+          leading: command == null
+              ? null
+              : Icon(Icons.terminal, size: 15, color: colors.textDim),
+          title: SelectionContainer.disabled(
+            child: Text(
+              command == null
+                  ? title
+                  : command.description.trim().isEmpty
+                  ? tr('命令执行记录')
+                  : command.description,
+              style: command == null
+                  ? headerStyle
+                  : TextStyle(fontSize: 12, color: colors.text),
+            ),
+          ),
+          subtitle: command != null || subtitle == null
+              ? null
+              : SelectionContainer.disabled(
+                  child: Text(subtitle, style: headerStyle),
+                ),
           children: [
-            if (result['truncated'] == true)
+            if (command != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _codeBlock(context, command.command),
+                    Text(title, style: headerStyle),
+                    if (subtitle != null) Text(subtitle, style: headerStyle),
+                  ],
+                ),
+              ),
+            if (truncated)
               Padding(
                 padding: const EdgeInsets.all(8),
-                child: Text(
-                  tr('输出过长，已截断'),
-                  style: TextStyle(color: colors.textDim, fontSize: 11),
+                child: SelectionContainer.disabled(
+                  child: Text(tr('输出过长，已截断'), style: headerStyle),
                 ),
               ),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 180),
               child: SingleChildScrollView(
                 padding: const EdgeInsets.all(10),
-                child: _aiSelectableText(
-                  result['output'] as String? ?? '',
+                child: Text(
+                  output,
                   style: TextStyle(
                     fontSize: 12,
                     fontFamily: 'monospace',
@@ -3301,6 +3649,17 @@ class _MessageState extends State<_Message> {
                 ),
               ),
             ),
+            if (onCopy != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: SelectionContainer.disabled(
+                  child: TextButton.icon(
+                    onPressed: onCopy,
+                    icon: const Icon(Icons.copy, size: 14),
+                    label: Text(tr('复制输出')),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -3308,9 +3667,13 @@ class _MessageState extends State<_Message> {
   }
 
   Widget _code(BuildContext context, String block) {
-    final colors = AppTheme.of(context);
     final newline = block.indexOf('\n');
     final code = (newline >= 0 ? block.substring(newline + 1) : block).trim();
+    return _codeBlock(context, code);
+  }
+
+  Widget _codeBlock(BuildContext context, String code) {
+    final colors = AppTheme.of(context);
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.symmetric(vertical: 6),
@@ -3351,6 +3714,22 @@ class _MessageState extends State<_Message> {
   }
 }
 
+const _messageSelectionSeparator = '\n\n';
+
+class _TranscriptSelectionDelegate extends StaticSelectionContainerDelegate {
+  @override
+  SelectedContent? getSelectedContent() {
+    final selected = super.getSelectedContent();
+    final text = selected?.plainText;
+    if (text == null || !text.startsWith(_messageSelectionSeparator)) {
+      return selected;
+    }
+    return SelectedContent(
+      plainText: text.substring(_messageSelectionSeparator.length),
+    );
+  }
+}
+
 class _MessageSelectionDelegate extends StaticSelectionContainerDelegate {
   @override
   SelectedContent? getSelectedContent() {
@@ -3373,7 +3752,11 @@ class _MessageSelectionDelegate extends StaticSelectionContainerDelegate {
       }
       text.write(selected.plainText);
     }
-    return text.isEmpty ? null : SelectedContent(plainText: text.toString());
+    // The scrollable joins the selected messages without inserting separators.
+    // Prefix each selected message and let the transcript drop the first one.
+    return text.isEmpty
+        ? null
+        : SelectedContent(plainText: '$_messageSelectionSeparator$text');
   }
 }
 
