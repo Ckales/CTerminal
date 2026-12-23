@@ -106,7 +106,9 @@ test('terminal reads stay serial through the Responses retry and continuation', 
       response.end(JSON.stringify({ error: {
         type: 'invalid_request_error',
         param: 'reasoning_effort',
-        message: 'Function tools with reasoning_effort require you to use /v1/responses',
+        message: body.reasoning_effort === undefined
+          ? 'Unsupported request configuration.'
+          : 'Function tools with reasoning_effort require you to use /v1/responses',
       } }));
       return;
     }
@@ -142,7 +144,6 @@ test('terminal reads stay serial through the Responses retry and continuation', 
     const messages = [{ role: 'user', content: 'Read both terminals.' }];
     const request = {
       model: 'gpt-5.4',
-      reasoningEffort: 'high',
       parallel_tool_calls: false,
       messages,
       tools: [{ type: 'function', function: {
@@ -158,7 +159,8 @@ test('terminal reads stay serial through the Responses retry and continuation', 
       } }],
     };
     for (const terminalId of [1, 2]) {
-      const events = await runWorker(server.address().port, request);
+      const turnRequest = terminalId === 1 ? { ...request, reasoningEffort: 'high' } : request;
+      const events = await runWorker(server.address().port, turnRequest);
       const proposal = events.at(-1);
       assert.equal(proposal.kind, 'tool');
       assert.equal(proposal.name, 'read_terminal_screen');
@@ -179,8 +181,56 @@ test('terminal reads stay serial through the Responses retry and continuation', 
     assert.deepEqual(requests.map(({ body }) => body.tools[0].function?.strict ?? body.tools[0].strict),
       [true, true, true, true]);
     assert.equal(requests[0].body.reasoning_effort, 'high');
-    assert.equal(requests.at(-1).body.reasoning.effort, 'high');
+    assert.equal(requests[1].body.reasoning.effort, 'high');
+    assert.equal(requests[2].body.reasoning_effort, undefined);
+    assert.equal(requests[3].body.reasoning, undefined);
     assert.equal(requests.at(-1).body.input.find((item) => item.type === 'function_call_output').call_id, 'read_1');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a rejection of service-default reasoning retries chat once through Responses', async () => {
+  const requests = [];
+  let rejectedParam = 'reasoning_effort';
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push({ path: request.url, body: JSON.parse(Buffer.concat(chunks)) });
+    response.writeHead(400, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: {
+      type: 'invalid_request_error',
+      param: request.url.endsWith('/responses') ? 'input' : rejectedParam,
+      message: 'Unsupported request configuration.',
+    } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const request = {
+      model: 'demo-model',
+      messages: [{ role: 'user', content: 'Explain an HTTP error.' }],
+    };
+    const events = await runWorker(server.address().port, request);
+    assert.deepEqual(requests.map(({ path }) => path), ['/v1/chat/completions', '/v1/responses']);
+    assert.equal(requests[0].body.reasoning_effort, undefined);
+    assert.equal(requests[1].body.reasoning, undefined);
+    assert.equal(requests[1].body.model, request.model);
+    assert.equal(requests[1].body.input[0].content[0].text, request.messages[0].content);
+    assert.deepEqual(events.map(({ kind, param }) => [kind, param]), [
+      ['http_error', 'reasoning_effort'], ['retry_responses', undefined], ['http_error', 'input'], ['error', undefined],
+    ]);
+
+    requests.length = 0;
+    await runWorker(server.address().port, { ...request, reasoningEffort: 'high' });
+    assert.deepEqual(requests.map(({ path }) => path), ['/v1/chat/completions']);
+    assert.equal(requests[0].body.reasoning_effort, 'high');
+
+    requests.length = 0;
+    rejectedParam = 'messages';
+    await runWorker(server.address().port, request);
+    assert.deepEqual(requests.map(({ path }) => path), ['/v1/chat/completions']);
   } finally {
     server.closeAllConnections();
     server.close();

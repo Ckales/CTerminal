@@ -71,10 +71,11 @@ async function errorDetails(response) {
   }
 }
 
-function needsResponses(status, error) {
-  return status === 400 &&
-    error.param === 'reasoning_effort' &&
-    typeof error.message === 'string' &&
+function needsResponses(status, error, reasoningEffort) {
+  if (status !== 400 || error.param !== 'reasoning_effort') return false;
+  // Chat Completions can reject the model's default even when no effort was sent.
+  if (reasoningEffort === undefined) return true;
+  return typeof error.message === 'string' &&
     error.message.includes('Function tools with reasoning_effort') &&
     error.message.includes('use /v1/responses');
 }
@@ -180,7 +181,7 @@ async function runTurn(baseUrl, apiKey, request, responses) {
           code: details.code,
           param: details.param,
         });
-        switchProtocol ||= tools.length > 0 && needsResponses(response.status, details);
+        switchProtocol ||= !responses && needsResponses(response.status, details, request.reasoningEffort);
         return response;
       }
       if (!response.body) return response;
