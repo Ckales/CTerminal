@@ -273,10 +273,18 @@ pub fn ai_tool_execute(
     terminal_id: u32,
     call_id: String,
     command: String,
+    current_shell: bool,
 ) -> Result<String, String> {
+    use cterm_core::ai_terminal::ShellScope;
+
+    let scope = if current_shell {
+        ShellScope::Current
+    } else {
+        ShellScope::Subshell
+    };
     crate::api::terminal::session_by_id(terminal_id)
         .ok_or_else(|| cterm_core::i18n::tr("目标终端已关闭，请重新发起请求"))?
-        .ai_execute(&call_id, &command)
+        .ai_execute_with_scope(&call_id, &command, scope)
 }
 
 pub fn ai_tool_read_screen(terminal_id: u32, scrollback_offset: u32) -> Result<String, String> {

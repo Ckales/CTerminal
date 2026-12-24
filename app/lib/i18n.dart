@@ -70,6 +70,7 @@ const _english = <String, String>{
   '待发送': 'Queued to send',
   '停止命令': 'Stop command',
   '确认在「{terminal}」执行？': 'Run in “{terminal}”?',
+  '确认在「{terminal}」的当前 shell 中执行？': 'Run in the current shell of “{terminal}”?',
   '确认向「{terminal}」发送输入？': 'Send input to “{terminal}”?',
   '待发送输入（转义显示）': 'Input to send (escaped)',
   '原始输入会发给目标终端当前运行的程序，每次发送都需要确认。':

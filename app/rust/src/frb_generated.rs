@@ -764,11 +764,16 @@ fn wire__crate__api__ai__ai_tool_execute_impl(
             let api_terminal_id = <u32>::sse_decode(&mut deserializer);
             let api_call_id = <String>::sse_decode(&mut deserializer);
             let api_command = <String>::sse_decode(&mut deserializer);
+            let api_current_shell = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
-                    let output_ok =
-                        crate::api::ai::ai_tool_execute(api_terminal_id, api_call_id, api_command)?;
+                    let output_ok = crate::api::ai::ai_tool_execute(
+                        api_terminal_id,
+                        api_call_id,
+                        api_command,
+                        api_current_shell,
+                    )?;
                     std::result::Result::Ok(output_ok)
                 })())
             }

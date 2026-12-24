@@ -158,6 +158,7 @@ abstract class RustLibApi extends BaseApi {
     required int terminalId,
     required String callId,
     required String command,
+    required bool currentShell,
   });
 
   Future<String> crateApiAiAiToolReadScreen({
@@ -961,6 +962,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required int terminalId,
     required String callId,
     required String command,
+    required bool currentShell,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -969,6 +971,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(terminalId, serializer);
           sse_encode_String(callId, serializer);
           sse_encode_String(command, serializer);
+          sse_encode_bool(currentShell, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -981,7 +984,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiAiAiToolExecuteConstMeta,
-        argValues: [terminalId, callId, command],
+        argValues: [terminalId, callId, command, currentShell],
         apiImpl: this,
       ),
     );
@@ -989,7 +992,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiAiAiToolExecuteConstMeta => const TaskConstMeta(
     debugName: "ai_tool_execute",
-    argNames: ["terminalId", "callId", "command"],
+    argNames: ["terminalId", "callId", "command", "currentShell"],
   );
 
   @override

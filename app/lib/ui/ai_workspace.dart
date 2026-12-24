@@ -1245,6 +1245,7 @@ class _AiWorkspaceState extends State<AiWorkspace> {
             terminalId: target.id,
             callId: callId,
             command: args['command'] as String,
+            currentShell: args['shell_scope'] == 'current',
           ),
           _ => throw FormatException(tr('工具调用格式无效')),
         };
@@ -2800,9 +2801,14 @@ class _AiPanelState extends State<_AiPanel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            tr(sendsInput ? '确认向「{terminal}」发送输入？' : '确认在「{terminal}」执行？', {
-              'terminal': title,
-            }),
+            tr(
+              sendsInput
+                  ? '确认向「{terminal}」发送输入？'
+                  : args['shell_scope'] == 'current'
+                  ? '确认在「{terminal}」的当前 shell 中执行？'
+                  : '确认在「{terminal}」执行？',
+              {'terminal': title},
+            ),
             style: TextStyle(
               color: colors.text,
               fontWeight: FontWeight.w600,

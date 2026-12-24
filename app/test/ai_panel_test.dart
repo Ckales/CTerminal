@@ -171,7 +171,8 @@ class _FakeApi extends Fake implements RustLibApi {
           StreamController<ai.AiChatEvent> events,
         })
       >[];
-  final toolExecutions = <({int terminalId, String callId, String command})>[];
+  final toolExecutions =
+      <({int terminalId, String callId, String command, bool currentShell})>[];
   final autoExecuteArgumentsJson = <String>[];
   final screenReads = <({int terminalId, int offset})>[];
   final terminalInputs = <({int terminalId, String text})>[];
@@ -271,11 +272,13 @@ class _FakeApi extends Fake implements RustLibApi {
     required int terminalId,
     required String callId,
     required String command,
+    required bool currentShell,
   }) {
     toolExecutions.add((
       terminalId: terminalId,
       callId: callId,
       command: command,
+      currentShell: currentShell,
     ));
     return nextToolExecution?.future ??
         Future.value(
@@ -2632,7 +2635,7 @@ void main() {
     await tester.tap(find.text('确认执行'));
     await tester.pump();
     expect(api.toolExecutions, [
-      (terminalId: session.id, callId: 'call_1', command: 'pwd'),
+      (terminalId: session.id, callId: 'call_1', command: 'pwd', currentShell: false),
     ]);
     expect(find.text('正在执行命令…'), findsOneWidget);
     expect(
@@ -2716,7 +2719,15 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
-    _emitToolCall(api.agentChats.single.events, command: command);
+    _emitToolCall(
+      api.agentChats.single.events,
+      toolArguments: {
+        'command': command,
+        'description': '查看当前目录',
+        'effect': 'read_only',
+        'shell_scope': 'current',
+      },
+    );
     await tester.pump(const Duration(milliseconds: 50));
     final card = find.byKey(const ValueKey('ai-tool-approval'));
     await tester.scrollUntilVisible(
@@ -2731,6 +2742,10 @@ void main() {
     );
     await tester.pump();
     expect(card, findsOneWidget);
+    expect(
+      find.descendant(of: card, matching: find.textContaining('当前 shell 中执行')),
+      findsOneWidget,
+    );
     expect(
       find.descendant(of: card, matching: find.text('查看当前目录')),
       findsOneWidget,
@@ -2747,6 +2762,7 @@ void main() {
     await tester.tap(find.text('确认执行'));
     await tester.pump(const Duration(milliseconds: 50));
     expect(api.toolExecutions.single.command, command);
+    expect(api.toolExecutions.single.currentShell, isTrue);
     app.dispose();
   });
 
@@ -3523,7 +3539,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(api.toolExecutions, [
-      (terminalId: originalId, callId: 'call_1', command: 'pwd'),
+      (terminalId: originalId, callId: 'call_1', command: 'pwd', currentShell: false),
     ]);
     expect(api.agentChats.last.terminalId, originalId);
     app.dispose();

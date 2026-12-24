@@ -7,6 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `chat_completion`
+
 String aiPresetsDefaults() =>
     RustLib.instance.api.crateApiAiAiPresetsDefaults();
 
@@ -104,10 +106,12 @@ Future<String> aiToolExecute({
   required int terminalId,
   required String callId,
   required String command,
+  required bool currentShell,
 }) => RustLib.instance.api.crateApiAiAiToolExecute(
   terminalId: terminalId,
   callId: callId,
   command: command,
+  currentShell: currentShell,
 );
 
 Future<String> aiToolReadScreen({

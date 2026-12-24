@@ -1,8 +1,6 @@
 //! Confirmed command execution in an existing terminal session.
 //!
-//! A private OSC marker brackets output from the active interactive shell. The
-//! token is unique per invocation and output is collected from the existing
-//! PTY/channel; this module never starts another shell.
+//! A private OSC marker brackets output collected from the existing PTY/channel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 pub(crate) const EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+pub enum ShellScope {
+    Subshell,
+    Current,
+}
 
 pub(crate) fn token() -> String {
     let time = SystemTime::now()
@@ -20,7 +24,7 @@ pub(crate) fn token() -> String {
     format!("{time:x}-{count:x}")
 }
 
-pub(crate) fn shell_command(command: &str, token: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn shell_command(command: &str, token: &str, scope: ShellScope) -> Result<Vec<u8>, String> {
     if command.trim().is_empty() {
         return Err(crate::i18n::tr("命令不能为空"));
     }
@@ -37,12 +41,17 @@ pub(crate) fn shell_command(command: &str, token: &str) -> Result<Vec<u8>, Strin
     let quoted = command.replace('\'', "'\\''");
     // Keep pager overrides scoped to eval in the current shell. Native zsh uses
     // `builtin` to reach eval; POSIX command suppresses eval's persistent assignments.
-    let line = format!(
-        "printf '\\033]777;cterm;begin;{token}\\007'; \
-         __cterm_ai_eval=command; \
+    let execute = format!(
+        "__cterm_ai_eval=command; \
          if [ -n \"${{ZSH_VERSION-}}\" ] && [[ ! -o POSIX_BUILTINS ]]; then __cterm_ai_eval=builtin; fi; \
-         GIT_PAGER=cat PAGER=cat \"$__cterm_ai_eval\" eval 'export GIT_PAGER PAGER; {quoted}'; \
-         __cterm_ai_status=$?; unset __cterm_ai_eval; \
+         GIT_PAGER=cat PAGER=cat \"$__cterm_ai_eval\" eval 'export GIT_PAGER PAGER; {quoted}'"
+    );
+    let execute = match scope {
+        ShellScope::Subshell => format!("( {execute} ); __cterm_ai_status=$?"),
+        ShellScope::Current => format!("{execute}; __cterm_ai_status=$?; unset __cterm_ai_eval"),
+    };
+    let line = format!(
+        "printf '\\033]777;cterm;begin;{token}\\007'; {execute}; \
          printf '\\033]777;cterm;end;{token};%s\\007' \"$__cterm_ai_status\"\r"
     );
     Ok(line.into_bytes())
@@ -237,8 +246,8 @@ mod tests {
 
     #[test]
     fn shell_command_quotes_eval_and_brackets_with_status() {
-        let command =
-            String::from_utf8(shell_command("printf '%s' 'a b'", "abc").unwrap()).unwrap();
+        let command = shell_command("printf '%s' 'a b'", "abc", ShellScope::Subshell).unwrap();
+        let command = String::from_utf8(command).unwrap();
         assert!(command.contains("eval 'export GIT_PAGER PAGER; printf "));
         assert!(command.contains("%s"));
         assert!(command.contains("a b"));
@@ -255,7 +264,8 @@ mod tests {
         use std::process::Command;
 
         let command = r#"/bin/sh -c 'printf "pager=%s/%s\n" "$GIT_PAGER" "$PAGER"'; cd /tmp; result=kept; false"#;
-        let wrapper = String::from_utf8(shell_command(command, "scope").unwrap()).unwrap();
+        let wrapper =
+            String::from_utf8(shell_command(command, "scope", ShellScope::Current).unwrap()).unwrap();
         let wrapper = wrapper.trim_end_matches('\r');
         for (shell, flags) in [
             ("/bin/sh", &[][..]),
@@ -330,10 +340,10 @@ mod tests {
 
     #[test]
     fn rejects_command_control_characters_and_large_lines() {
-        assert!(shell_command("echo hi\r", "x").is_err());
-        assert!(shell_command("echo hi\u{1b}[2J", "x").is_err());
-        assert!(shell_command(&"x".repeat(4 * 1024 + 1), "x").is_err());
-        assert!(shell_command("echo hi\nthere", "x").is_ok());
+        assert!(shell_command("echo hi\r", "x", ShellScope::Subshell).is_err());
+        assert!(shell_command("echo hi\u{1b}[2J", "x", ShellScope::Subshell).is_err());
+        assert!(shell_command(&"x".repeat(4 * 1024 + 1), "x", ShellScope::Subshell).is_err());
+        assert!(shell_command("echo hi\nthere", "x", ShellScope::Subshell).is_ok());
     }
 
     #[test]

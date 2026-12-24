@@ -4,6 +4,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cterm_core::ai_terminal::ShellScope;
 use cterm_core::frame::Palette;
 use cterm_core::history::History;
 use cterm_core::local::{self, LocalOptions};
@@ -70,13 +71,37 @@ fn executes_in_the_original_shell_captures_output_and_exit_status() {
     let session = interactive_shell();
     wait_until_prompt(&session);
     let result = session
-        .ai_execute("call-1", "cd /tmp; printf 'same-shell\\n'; false")
+        .ai_execute_with_scope(
+            "call-1",
+            "cd /tmp; printf 'same-shell\\n'; false",
+            ShellScope::Current,
+        )
         .expect("execute confirmed command");
     let result: serde_json::Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result["status"], "completed");
     assert_eq!(result["exitCode"], 1);
     assert_eq!(result["output"], "same-shell\n");
     assert!(session.cwd().unwrap().ends_with("/tmp"));
+    session.close();
+}
+
+#[test]
+fn subshell_exit_returns_status_without_ending_the_terminal() {
+    let session = interactive_shell();
+    wait_until_prompt(&session);
+    let original_dir = session.cwd().unwrap();
+
+    for code in [0, 7] {
+        let result = session
+            .ai_execute("probe", &format!("cd /; printf 'probe\\n'; exit {code}"))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["exitCode"], code);
+        assert_eq!(result["output"], "probe\n");
+        wait_until_prompt(&session);
+        assert_eq!(session.cwd().unwrap(), original_dir);
+    }
     session.close();
 }
 

@@ -20,6 +20,7 @@ use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{self, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor};
 
+use crate::ai_terminal::ShellScope;
 use crate::frame::{self, Frame, Palette};
 use crate::highlight::Highlight;
 use crate::history::History;
@@ -856,16 +857,31 @@ impl Session {
             .map_err(|error| crate::trf!("发送终端输入失败：{error}", error = error))
     }
 
-    /// Execute a user-confirmed command through this session's existing shell/connection.
+    /// Execute a user-confirmed command in a subshell of this session's existing shell.
     /// A timed-out call keeps watching for its marker while its shell connection remains alive.
     pub fn ai_execute(&self, call_id: &str, command: &str) -> Result<String, String> {
-        self.ai_execute_with_timeout(call_id, command, crate::ai_terminal::EXECUTION_TIMEOUT)
+        self.ai_execute_with_scope(call_id, command, ShellScope::Subshell)
+    }
+
+    pub fn ai_execute_with_scope(
+        &self,
+        call_id: &str,
+        command: &str,
+        scope: ShellScope,
+    ) -> Result<String, String> {
+        self.ai_execute_with_timeout(
+            call_id,
+            command,
+            scope,
+            crate::ai_terminal::EXECUTION_TIMEOUT,
+        )
     }
 
     fn ai_execute_with_timeout(
         &self,
         call_id: &str,
         command: &str,
+        scope: ShellScope,
         timeout: Duration,
     ) -> Result<String, String> {
         if call_id.trim().is_empty() {
@@ -879,7 +895,7 @@ impl Session {
         }
 
         let token = crate::ai_terminal::token();
-        let bytes = crate::ai_terminal::shell_command(command, &token)?;
+        let bytes = crate::ai_terminal::shell_command(command, &token, scope)?;
         let _gate = self.ai_write_gate.lock().unwrap();
         // Read and release Term before locking execution to avoid inversion with
         // the parser, which takes Term before observing AI output.
@@ -1562,7 +1578,7 @@ mod tests {
         let session = &harness.session;
         let result: serde_json::Value = serde_json::from_str(
             &session
-                .ai_execute_with_timeout("pager", "less file.txt", Duration::ZERO)
+                .ai_execute_with_timeout("pager", "less file.txt", ShellScope::Subshell, Duration::ZERO)
                 .unwrap(),
         )
         .unwrap();
@@ -1584,7 +1600,7 @@ mod tests {
         assert_eq!(harness.take_written(), b"q");
         assert_eq!(
             session
-                .ai_execute_with_timeout("next", "pwd", Duration::ZERO)
+                .ai_execute_with_timeout("next", "pwd", ShellScope::Subshell, Duration::ZERO)
                 .unwrap_err(),
             crate::i18n::tr("该终端会话已有命令执行中")
         );
@@ -1592,7 +1608,7 @@ mod tests {
 
         harness.feed(&format!("\x1b]777;cterm;end;{token};0\x07\r\n$ "));
         assert!(session
-            .ai_execute_with_timeout("next", "pwd", Duration::ZERO)
+            .ai_execute_with_timeout("next", "pwd", ShellScope::Subshell, Duration::ZERO)
             .is_ok());
     }
 
@@ -1603,7 +1619,7 @@ mod tests {
         harness.foreground_ssh.store(42, Ordering::Relaxed);
         harness.live_ssh.store(42, Ordering::Relaxed);
         let result = session
-            .ai_execute_with_timeout("remote", "pwd", Duration::ZERO)
+            .ai_execute_with_timeout("remote", "pwd", ShellScope::Subshell, Duration::ZERO)
             .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&result).unwrap()["status"],
@@ -1615,7 +1631,7 @@ mod tests {
         harness.foreground_ssh.store(0, Ordering::Relaxed);
         assert_eq!(
             session
-                .ai_execute_with_timeout("local", "pwd", Duration::ZERO)
+                .ai_execute_with_timeout("local", "pwd", ShellScope::Subshell, Duration::ZERO)
                 .unwrap_err(),
             crate::i18n::tr("该终端会话已有命令执行中")
         );
@@ -1624,7 +1640,7 @@ mod tests {
         // Once OpenSSH exits, it cannot emit the missing end marker.
         harness.live_ssh.store(0, Ordering::Relaxed);
         session
-            .ai_execute_with_timeout("local", "pwd", Duration::ZERO)
+            .ai_execute_with_timeout("local", "pwd", ShellScope::Subshell, Duration::ZERO)
             .unwrap();
         assert!(!harness.take_written().is_empty());
     }
