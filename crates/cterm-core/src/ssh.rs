@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, Mutex};
 use crate::config::{ForwardedPort, Profile, ProfileKind, SshOptions, SshSettings};
 use crate::i18n::tr;
 use crate::session::{Output, Transport, WinSize};
+use crate::sftp::{DirectoryObserver, DirectoryReports};
 use crate::{log, secrets};
 
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -53,6 +54,7 @@ pub struct SshTransport {
 pub struct SshShared {
     handle: std::sync::OnceLock<Arc<Handle<HostCheck>>>,
     shell_ready: Arc<AtomicBool>,
+    directory: StdMutex<DirectoryReports>,
 }
 
 struct ShellReadyReset(Arc<AtomicBool>);
@@ -64,6 +66,10 @@ impl Drop for ShellReadyReset {
 }
 
 impl SshShared {
+    pub(crate) fn directory(&self) -> Option<String> {
+        self.directory.lock().unwrap().directory()
+    }
+
     pub(crate) async fn open_subsystem(
         &self,
         name: &str,
@@ -110,6 +116,10 @@ impl Transport for SshTransport {
     fn ai_shell_ready(&self) -> bool {
         // SSH does not expose a portable foreground-process/prompt query. The UI must
         // obtain explicit confirmation that the remote terminal is at a shell prompt.
+        self.shared.shell_ready.load(Ordering::Acquire)
+    }
+
+    fn remote_shell_connected(&self) -> bool {
         self.shared.shell_ready.load(Ordering::Acquire)
     }
 }
@@ -595,6 +605,8 @@ impl Job {
             .store(scripts.is_empty(), Ordering::Release);
         let mut recent_output = String::new();
         let mut exit_reason = None;
+        let mut directory_parser = alacritty_terminal::vte::Parser::<>::new();
+        let mut directory_observer = DirectoryObserver(&self.shared.directory);
 
         let reason = loop {
             tokio::select! {
@@ -622,6 +634,7 @@ impl Job {
                 },
                 message = channel.wait() => match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        directory_parser.advance(&mut directory_observer, &data);
                         if !scripts.is_empty() {
                             recent_output.push_str(&String::from_utf8_lossy(&data));
                             if let Some(script) = scripts.first() {

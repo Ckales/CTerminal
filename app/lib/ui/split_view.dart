@@ -36,8 +36,6 @@ class SplitView extends StatelessWidget {
         ? Color.alphaBlend(colors.accent.withValues(alpha: 0.6), colors.chrome)
         : colors.chrome;
     final app = AppScope.of(context);
-    final ssh = session.profileType == 'ssh' && session.started && !session.exited;
-    final showSftpPanel = session.sftpVisible && session.started;
     final closeButton = multiple
         ? IconButton(
             tooltip: tr('关闭窗格'),
@@ -60,50 +58,54 @@ class SplitView extends StatelessWidget {
       decoration: BoxDecoration(
         border: multiple ? Border.all(color: borderColor, width: _paneBorderWidth) : null,
       ),
-      child: LayoutBuilder(builder: (context, constraints) => Stack(children: [
-        Positioned.fill(child: TerminalView(session: session, tab: tab, active: visible && focused)),
-        if (!showSftpPanel && (ssh || closeButton != null))
-          Positioned(
-            top: 6,
-            right: 14,
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (ssh) SftpButton(onTap: () {
-                app.focusPane(tab, session);
-                app.runAction('open-sftp');
-              }),
-              if (ssh && closeButton != null) const SizedBox(width: 6),
-              ?closeButton,
-            ]),
-          ),
-        if (showSftpPanel)
-          Positioned(
-            top: 0,
-            right: 0,
-            bottom: 0,
-            width: (constraints.maxWidth * 0.6).clamp(280.0, 520.0),
-            child: SftpPanel(
-              key: ObjectKey(session),
-              session: session,
-              visible: visible,
-              onClose: () {
-                app.focusPane(tab, session);
-                app.runAction('open-sftp');
-              },
+      child: ListenableBuilder(listenable: session.meta, builder: (context, _) {
+        final ssh = session.profileType == 'ssh' && session.started && !session.exited;
+        final showSftpPanel = session.sftpVisible && session.started;
+        return LayoutBuilder(builder: (context, constraints) => Stack(children: [
+          Positioned.fill(child: TerminalView(session: session, tab: tab, active: visible && focused)),
+          if (!showSftpPanel && (ssh || closeButton != null))
+            Positioned(
+              top: 6,
+              right: 14,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (ssh) SftpButton(onTap: () {
+                  app.focusPane(tab, session);
+                  app.runAction('open-sftp');
+                }),
+                if (ssh && closeButton != null) const SizedBox(width: 6),
+                ?closeButton,
+              ]),
             ),
-          ),
-        if (tab.broadcast || (app.broadcastAllTabs && focused))
-          Positioned(
-            top: 4,
-            left: 4,
-            child: IgnorePointer(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(color: colors.danger.withValues(alpha: 0.8), borderRadius: BorderRadius.circular(3)),
-                child: Text(tr(app.broadcastAllTabs ? '广播到所有标签页' : '广播输入'), style: TextStyle(fontSize: 11, color: Colors.white)),
+          if (showSftpPanel)
+            Positioned(
+              top: 0,
+              right: 0,
+              bottom: 0,
+              width: (constraints.maxWidth * 0.6).clamp(280.0, 520.0),
+              child: SftpPanel(
+                key: ValueKey(session.id),
+                session: session,
+                visible: visible,
+                onClose: () {
+                  app.focusPane(tab, session);
+                  app.runAction('open-sftp');
+                },
               ),
             ),
-          ),
-      ])),
+          if (tab.broadcast || (app.broadcastAllTabs && focused))
+            Positioned(
+              top: 4,
+              left: 4,
+              child: IgnorePointer(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(color: colors.danger.withValues(alpha: 0.8), borderRadius: BorderRadius.circular(3)),
+                  child: Text(tr(app.broadcastAllTabs ? '广播到所有标签页' : '广播输入'), style: TextStyle(fontSize: 11, color: Colors.white)),
+                ),
+              ),
+            ),
+        ]));
+      }),
     );
     final drag = splitDrag;
     if (drag == null) return child;

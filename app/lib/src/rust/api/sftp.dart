@@ -16,6 +16,12 @@ Future<int> sftpOpen({required int termId}) =>
 Future<String> sftpHome({required int id}) =>
     RustLib.instance.api.crateApiSftpSftpHome(id: id);
 
+Future<String> sftpInitialDirectory({required int id, required int termId}) =>
+    RustLib.instance.api.crateApiSftpSftpInitialDirectory(
+      id: id,
+      termId: termId,
+    );
+
 Future<List<SftpFileEntry>> sftpList({required int id, required String path}) =>
     RustLib.instance.api.crateApiSftpSftpList(id: id, path: path);
 

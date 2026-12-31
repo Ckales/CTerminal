@@ -66,6 +66,10 @@ pub trait Transport: Send {
     fn line_editor_ready(&self) -> bool {
         false
     }
+    /// An established SSH terminal can use screen evidence to identify its line editor.
+    fn remote_shell_connected(&self) -> bool {
+        false
+    }
 }
 
 /// 连接层 → 引擎
@@ -201,6 +205,8 @@ struct CommandAnchor {
     point: (i32, usize),
     columns: usize,
     right_prompt: Option<(Column, String)>,
+    prompt: String,
+    bracketed_paste: bool,
 }
 
 struct AiExecution {
@@ -607,6 +613,8 @@ impl Session {
                 point: (cursor.line.0 + history_size, cursor.column.0),
                 columns: term.columns(),
                 right_prompt,
+                prompt: text_before_cursor(&term, cursor),
+                bracketed_paste: term.mode().contains(TermMode::BRACKETED_PASTE),
             });
         }
     }
@@ -705,13 +713,13 @@ impl Session {
         {
             return false;
         }
-        let bytes = {
+        let (bytes, remote_editor) = {
             let term = self.term.lock();
             let anchor = self.anchor.lock().unwrap();
-            let Some(distance) = anchor
-                .as_ref()
-                .and_then(|anchor| command_cursor_distance(&term, anchor, col, row, right_half))
-            else {
+            let Some(anchor) = anchor.as_ref() else {
+                return false;
+            };
+            let Some(distance) = command_cursor_distance(&term, anchor, col, row, right_half) else {
                 return false;
             };
             if distance == 0 {
@@ -729,14 +737,20 @@ impl Session {
             let Some(arrow) = input::encode_key(&key, *term.mode()) else {
                 return false;
             };
-            arrow.repeat(distance.unsigned_abs())
+            let start = anchor_point(&term, anchor.point).unwrap();
+            let remote_editor = text_before_cursor(&term, start) == anchor.prompt
+                && ((anchor.bracketed_paste && term.mode().contains(TermMode::BRACKETED_PASTE))
+                    || anchor.prompt.ends_with(['$', '#', '%', '>']));
+            (arrow.repeat(distance.unsigned_abs()), remote_editor)
         };
         self.transport
             .lock()
             .unwrap()
             .as_mut()
             .is_some_and(|transport| {
-                transport.line_editor_ready() && transport.write(&bytes).is_ok()
+                (transport.line_editor_ready()
+                    || (remote_editor && transport.remote_shell_connected()))
+                    && transport.write(&bytes).is_ok()
             })
     }
 
@@ -1039,6 +1053,21 @@ impl Session {
         self.transport.lock().unwrap().as_ref()?.ssh()
     }
 
+    /// 远端 Shell 报告的目录，或当前提示符里显示的完整路径。
+    pub fn ssh_directory(&self) -> Option<String> {
+        let ssh = self.ssh()?;
+        ssh.directory().or_else(|| {
+            let term = self.term.lock();
+            if term.mode().contains(TermMode::ALT_SCREEN) {
+                return None;
+            }
+            let cursor = term.grid().cursor.point;
+            let start = Point::new(cursor.line, Column(0));
+            let prompt = term.bounds_to_string(start, cursor);
+            crate::sftp::prompt_directory(&prompt)
+        })
+    }
+
     /// 本地 shell 的当前目录
     pub fn cwd(&self) -> Option<String> {
         let pid = self.transport.lock().unwrap().as_ref()?.pid()?;
@@ -1203,6 +1232,17 @@ fn anchor_point<T>(term: &Term<T>, (line, col): (i32, usize)) -> Option<Point> {
         return None;
     }
     Some(Point::new(line, Column(col.min(term.columns() - 1))))
+}
+
+fn text_before_cursor<T>(term: &Term<T>, cursor: Point) -> String {
+    if cursor.column.0 == 0 {
+        return String::new();
+    }
+    let start = Point::new(cursor.line, Column(0));
+    let end = Point::new(cursor.line, cursor.column - 1);
+    let mut text = term.bounds_to_string(start, end);
+    text.truncate(text.trim_end().len());
+    text
 }
 
 fn command_cursor_distance<T>(

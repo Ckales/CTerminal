@@ -319,4 +319,8 @@ impl Transport for LocalTransport {
             false
         }
     }
+
+    fn remote_shell_connected(&self) -> bool {
+        matches!(self.ai_shell(), Some(AiShell::OpenSsh(_)))
+    }
 }

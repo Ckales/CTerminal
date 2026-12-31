@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -50,13 +51,13 @@ String remoteParent(String path) {
 /// 本地已有同名文件时加序号：a.txt → a (1).txt
 String uniqueLocalPath(String dir, String name) {
   var candidate = '$dir${Platform.pathSeparator}$name';
-  if (!File(candidate).existsSync()) return candidate;
+  if (FileSystemEntity.typeSync(candidate, followLinks: false) == FileSystemEntityType.notFound) return candidate;
   final dot = name.lastIndexOf('.');
   final stem = dot > 0 ? name.substring(0, dot) : name;
   final ext = dot > 0 ? name.substring(dot) : '';
   for (var index = 1;; index++) {
     candidate = '$dir${Platform.pathSeparator}$stem ($index)$ext';
-    if (!File(candidate).existsSync()) return candidate;
+    if (FileSystemEntity.typeSync(candidate, followLinks: false) == FileSystemEntityType.notFound) return candidate;
   }
 }
 
@@ -85,12 +86,16 @@ class SftpPanel extends StatefulWidget {
 class _SftpPanelState extends State<SftpPanel> {
   int? _sftp;
   String _path = '';
+  String? _requestedPath;
+  int _listingRequest = 0;
   List<rust.SftpFileEntry> _entries = [];
   bool _loading = true;
   String _error = '';
   final TextEditingController _pathField = TextEditingController();
   final List<_Transfer> _transfers = [];
-  int? _selected;
+  final Set<String> _selected = {};
+  final Map<String, ({bool extend, bool toggle})> _clickModifiers = {};
+  String? _selectionAnchor;
   AppState? _app;
 
   @override
@@ -132,14 +137,15 @@ class _SftpPanelState extends State<SftpPanel> {
       _error = '';
     });
     try {
-      final id = await rust.sftpOpen(termId: widget.session.id);
+      final termId = widget.session.id;
+      final id = _sftp ?? await rust.sftpOpen(termId: termId);
       if (!mounted) {
         rust.sftpClose(id: id);
         return;
       }
       _sftp = id;
-      final home = await rust.sftpHome(id: id);
-      if (mounted) await _open(home);
+      final path = widget.session.sftpDirectory ?? await rust.sftpInitialDirectory(id: id, termId: termId);
+      if (mounted) await _open(path);
     } catch (error) {
       if (mounted) {
         setState(() {
@@ -152,23 +158,34 @@ class _SftpPanelState extends State<SftpPanel> {
 
   Future<void> _open(String path) async {
     final id = _sftp;
-    if (id == null) return;
+    if (!mounted || id == null) return;
+    final request = ++_listingRequest;
+    _requestedPath = path;
     setState(() {
       _loading = true;
       _error = '';
     });
     try {
       final entries = await rust.sftpList(id: id, path: path);
-      if (!mounted) return;
+      if (!mounted || request != _listingRequest) return;
       setState(() {
+        if (path == _path) {
+          final names = entries.map((entry) => entry.name).toSet();
+          _selected.retainAll(names);
+          if (!names.contains(_selectionAnchor)) _selectionAnchor = null;
+        } else {
+          _selected.clear();
+          _clickModifiers.clear();
+          _selectionAnchor = null;
+        }
         _path = path;
+        widget.session.sftpDirectory = path;
         _pathField.text = path;
         _entries = entries;
-        _selected = null;
         _loading = false;
       });
     } catch (error) {
-      if (mounted) {
+      if (mounted && request == _listingRequest) {
         setState(() {
           _loading = false;
           _error = '$error';
@@ -177,9 +194,18 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
+  void _retry() {
+    final path = _requestedPath;
+    if (_sftp == null || path == null) {
+      _connect();
+    } else {
+      _open(path);
+    }
+  }
+
   Future<void> _run(Future<void> Function(int id) action) async {
     final id = _sftp;
-    if (id == null) return;
+    if (!mounted || id == null) return;
     try {
       await action(id);
     } catch (error) {
@@ -189,10 +215,10 @@ class _SftpPanelState extends State<SftpPanel> {
     await _open(_path);
   }
 
-  void _track(_Transfer transfer, Stream<rust.SftpProgress> stream) {
+  Future<void> _track(_Transfer transfer, Stream<rust.SftpProgress> stream) async {
     setState(() => _transfers.insert(0, transfer));
-    stream.listen(
-      (progress) {
+    try {
+      await for (final progress in stream) {
         if (!mounted) return;
         setState(() {
           if (progress.finished) {
@@ -204,24 +230,23 @@ class _SftpPanelState extends State<SftpPanel> {
           }
         });
         if (progress.finished && transfer.upload) _open(_path);
-      },
-      onError: (Object error) {
-        if (mounted) {
-          setState(() {
-            transfer.finished = true;
-            transfer.error = '$error';
-          });
-        }
-      },
-    );
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          transfer.finished = true;
+          transfer.error = '$error';
+        });
+      }
+    }
   }
 
-  void _download(rust.SftpFileEntry entry) {
+  Future<void> _download(rust.SftpFileEntry entry, String directory) async {
     final id = _sftp;
-    if (id == null) return;
+    if (!mounted || id == null) return;
     final local = uniqueLocalPath(rust.downloadsDir(), entry.name);
     final transfer = _Transfer(name: entry.name, upload: false, localPath: local)..total = entry.size;
-    _track(transfer, rust.sftpDownload(id: id, remote: remoteJoin(_path, entry.name), local: local));
+    await _track(transfer, rust.sftpDownload(id: id, remote: remoteJoin(directory, entry.name), local: local));
   }
 
   Future<void> _pickUploads() async {
@@ -242,7 +267,51 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
-  Future<void> _entryMenu(rust.SftpFileEntry entry, Offset position) async {
+  void _select(String name, {required bool extend, required bool toggle}) {
+    final index = _entries.indexWhere((entry) => entry.name == name);
+    if (index < 0) return;
+    setState(() {
+      final anchor = _entries.indexWhere((entry) => entry.name == _selectionAnchor);
+      if (extend && anchor >= 0) {
+        final (start, end) = anchor < index ? (anchor, index) : (index, anchor);
+        if (!toggle) _selected.clear();
+        _selected.addAll(_entries.getRange(start, end + 1).map((entry) => entry.name));
+        return;
+      }
+      if (toggle) {
+        if (!_selected.remove(name)) _selected.add(name);
+      } else {
+        _selected
+          ..clear()
+          ..add(name);
+      }
+      _selectionAnchor = name;
+    });
+  }
+
+  Future<void> _deleteEntries(String directory, List<rust.SftpFileEntry> entries) async {
+    final id = _sftp;
+    if (!mounted || id == null) return;
+    final errors = <String>[];
+    for (final entry in entries) {
+      try {
+        await rust.sftpRemove(id: id, path: remoteJoin(directory, entry.name), isDir: entry.isDir && !entry.isLink);
+      } catch (error) {
+        errors.add('${entry.name}: $error');
+      }
+      if (!mounted) return;
+    }
+    if (directory == _path && (!_loading || _requestedPath == directory)) {
+      await _open(directory);
+    }
+    if (mounted && errors.isNotEmpty) setState(() => _error = errors.join('\n'));
+  }
+
+  Future<void> _entryMenu(Offset position) async {
+    final directory = _path;
+    final entries = _entries.where((entry) => _selected.contains(entry.name)).toList();
+    final single = entries.length == 1 ? entries.single : null;
+    final files = entries.where((entry) => !entry.isDir).toList();
     final colors = AppTheme.of(context);
     PopupMenuItem<String> item(String value, String label, {bool danger = false}) => PopupMenuItem(
           value: value,
@@ -253,36 +322,43 @@ class _SftpPanelState extends State<SftpPanel> {
       context: context,
       position: RelativeRect.fromLTRB(position.dx, position.dy, position.dx, position.dy),
       items: [
-        if (entry.isDir) item('open', '打开') else item('download', '下载到“下载”文件夹'),
-        item('rename', '重命名'),
-        item('copy', '复制路径'),
+        if (single?.isDir == true) item('open', '打开'),
+        if (files.isNotEmpty) item('download', single == null ? '下载所选文件' : '下载到“下载”文件夹'),
+        if (single != null) item('rename', '重命名'),
+        item('copy', single == null ? '复制所选路径' : '复制路径'),
         const PopupMenuDivider(height: 8),
         item('delete', '删除', danger: true),
       ],
     );
     if (!mounted || chosen == null) return;
-    final full = remoteJoin(_path, entry.name);
     switch (chosen) {
       case 'open':
-        _open(full);
+        _open(remoteJoin(directory, single!.name));
       case 'download':
-        _download(entry);
+        for (final entry in files) {
+          await _download(entry, directory);
+        }
       case 'copy':
-        Clipboard.setData(ClipboardData(text: full));
+        Clipboard.setData(ClipboardData(text: entries.map((entry) => remoteJoin(directory, entry.name)).join('\n')));
       case 'rename':
+        final entry = single!;
         final name = await showTextPrompt(context, title: '重命名', initial: entry.name);
         if (name == null || name.trim().isEmpty || name == entry.name) return;
-        await _run((id) => rust.sftpRename(id: id, from: full, to: remoteJoin(_path, name.trim())));
+        await _run((id) => rust.sftpRename(id: id, from: remoteJoin(directory, entry.name), to: remoteJoin(directory, name.trim())));
       case 'delete':
         final ok = await showConfirm(
           context,
-          title: tr('删除{kind}？', {'kind': tr(entry.isDir ? '文件夹' : '文件')}),
-          message: tr(entry.isDir ? '「{name}」及其中的全部内容会被删除，无法恢复。' : '「{name}」会被删除，无法恢复。', {'name': entry.name}),
+          title: single == null
+              ? tr('删除所选的 {count} 项？', {'count': '${entries.length}'})
+              : tr('删除{kind}？', {'kind': tr(single.isDir ? '文件夹' : '文件')}),
+          message: single == null
+              ? tr('所选文件和文件夹及其内容会被删除，无法恢复。')
+              : tr(single.isDir ? '「{name}」及其中的全部内容会被删除，无法恢复。' : '「{name}」会被删除，无法恢复。', {'name': single.name}),
           confirm: '删除',
           danger: true,
         );
         if (!ok) return;
-        await _run((id) => rust.sftpRemove(id: id, path: full, isDir: entry.isDir && !entry.isLink));
+        await _deleteEntries(directory, entries);
     }
   }
 
@@ -320,8 +396,8 @@ class _SftpPanelState extends State<SftpPanel> {
                 ),
               ),
               tool(Icons.arrow_upward, '上一级', _path == '/' || _path.isEmpty ? null : () => _open(remoteParent(_path))),
-              tool(Icons.refresh, '刷新', () => _sftp == null ? _connect() : _open(_path)),
-              tool(Icons.create_new_folder_outlined, '新建文件夹', _sftp == null
+              tool(Icons.refresh, '刷新', _loading ? null : () => _path.isEmpty ? _retry() : _open(_path)),
+              tool(Icons.create_new_folder_outlined, '新建文件夹', _path.isEmpty
                   ? null
                   : () async {
                       final name = await showTextPrompt(context, title: '新建文件夹');
@@ -339,7 +415,7 @@ class _SftpPanelState extends State<SftpPanel> {
               color: colors.danger.withValues(alpha: 0.12),
               child: Row(children: [
                 Expanded(child: Text(_error, style: TextStyle(fontSize: 12, color: colors.danger))),
-                TextButton(onPressed: _sftp == null ? _connect : () => _open(_path), child: Text(tr('重试'))),
+                TextButton(onPressed: _retry, child: Text(tr('重试'))),
               ]),
             ),
           Expanded(
@@ -350,34 +426,70 @@ class _SftpPanelState extends State<SftpPanel> {
                     itemExtent: 30,
                     itemBuilder: (context, index) {
                       final entry = _entries[index];
-                      final selected = _selected == index;
-                      return GestureDetector(
-                        onTap: () => setState(() => _selected = index),
-                        onDoubleTap: () => entry.isDir ? _open(remoteJoin(_path, entry.name)) : _download(entry),
-                        onSecondaryTapUp: (details) {
-                          setState(() => _selected = index);
-                          _entryMenu(entry, details.globalPosition);
+                      final selected = _selected.contains(entry.name);
+                      return Listener(
+                        key: ValueKey(entry.name),
+                        onPointerDown: (event) {
+                          if (event.buttons != kPrimaryButton) return;
+                          final keyboard = HardwareKeyboard.instance;
+                          _clickModifiers[entry.name] = (
+                            extend: keyboard.isShiftPressed,
+                            toggle: keyboard.isMetaPressed || keyboard.isControlPressed,
+                          );
                         },
-                        child: Container(
-                          color: selected ? colors.accent.withValues(alpha: 0.18) : Colors.transparent,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          child: Row(children: [
-                            Icon(
-                              entry.isDir ? Icons.folder_outlined : (entry.isLink ? Icons.link : Icons.insert_drive_file_outlined),
-                              size: 15,
-                              color: entry.isDir ? colors.accent : colors.textDim,
+                        onPointerCancel: (_) => _clickModifiers.remove(entry.name),
+                        child: GestureDetector(
+                          onTap: () {
+                            final modifiers = _clickModifiers.remove(entry.name);
+                            _select(entry.name, extend: modifiers?.extend ?? false, toggle: modifiers?.toggle ?? false);
+                          },
+                          onDoubleTap: () {
+                            final modifiers = _clickModifiers.remove(entry.name);
+                            final extend = modifiers?.extend ?? false;
+                            final toggle = modifiers?.toggle ?? false;
+                            _select(entry.name, extend: extend, toggle: toggle);
+                            if (extend || toggle) return;
+                            if (entry.isDir) {
+                              _open(remoteJoin(_path, entry.name));
+                            } else {
+                              _download(entry, _path);
+                            }
+                          },
+                          onSecondaryTapUp: (details) {
+                            if (!_selected.contains(entry.name)) {
+                              setState(() {
+                                _selected
+                                  ..clear()
+                                  ..add(entry.name);
+                                _selectionAnchor = entry.name;
+                              });
+                            }
+                            _entryMenu(details.globalPosition);
+                          },
+                          child: Semantics(
+                            selected: selected,
+                            child: Container(
+                              color: selected ? colors.accent.withValues(alpha: 0.18) : Colors.transparent,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              child: Row(children: [
+                                Icon(
+                                  entry.isDir ? Icons.folder_outlined : (entry.isLink ? Icons.link : Icons.insert_drive_file_outlined),
+                                  size: 15,
+                                  color: entry.isDir ? colors.accent : colors.textDim,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(flex: 3, child: Text(entry.name, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: colors.text))),
+                                SizedBox(
+                                  width: 64,
+                                  child: Text(entry.isDir ? '' : formatSize(entry.size), textAlign: TextAlign.right, style: TextStyle(fontSize: 11, color: colors.textDim)),
+                                ),
+                                const SizedBox(width: 10),
+                                Flexible(flex: 2, child: Text(formatTime(entry.modified), overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: colors.textDim))),
+                                const SizedBox(width: 10),
+                                Flexible(child: Text(formatPermissions(entry.permissions), overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: colors.textDim, fontFamily: 'Menlo'))),
+                              ]),
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(entry.name, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: colors.text))),
-                            SizedBox(
-                              width: 64,
-                              child: Text(entry.isDir ? '' : formatSize(entry.size), textAlign: TextAlign.right, style: TextStyle(fontSize: 11, color: colors.textDim)),
-                            ),
-                            const SizedBox(width: 10),
-                            Text(formatTime(entry.modified), style: TextStyle(fontSize: 11, color: colors.textDim)),
-                            const SizedBox(width: 10),
-                            Text(formatPermissions(entry.permissions), style: TextStyle(fontSize: 11, color: colors.textDim, fontFamily: 'Menlo')),
-                          ]),
+                          ),
                         ),
                       );
                     },

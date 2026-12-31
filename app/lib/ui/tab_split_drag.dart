@@ -122,13 +122,13 @@ class _TabSplitDropPaneState extends State<TabSplitDropPane> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.visible) return widget.child;
     final colors = AppTheme.of(context);
     return Stack(
       fit: StackFit.passthrough,
       children: [
+        // Keep the terminal pane mounted when only the drop preview is hidden.
         widget.child,
-        Positioned.fill(
+        if (widget.visible) Positioned.fill(
           child: IgnorePointer(
             child: ValueListenableBuilder<TabSplitTarget?>(
               valueListenable: widget.drag,

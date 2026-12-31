@@ -32,6 +32,8 @@ class TerminalSession extends ChangeNotifier {
   String programTitle = '';
   /// SSH 窗格是否展开 SFTP 面板（界面状态）
   bool sftpVisible = false;
+  /// 关闭面板只释放 SFTP 通道，目录随当前 SSH 会话保留。
+  String? sftpDirectory;
   bool exited = false;
   String exitReason = '';
   bool get started => _id != 0;
@@ -68,6 +70,7 @@ class TerminalSession extends ChangeNotifier {
     _events = termOpen(id: _id, profileJson: jsonEncode(opened), size: size).listen(_onEvent, onError: (Object error) {
       _markExited('$error');
     });
+    meta.value++;
   }
 
   void _onEvent(TermEvent event) {
@@ -136,10 +139,10 @@ class TerminalSession extends ChangeNotifier {
     final size = lastSize;
     if (size == null) return;
     _shutdown();
+    sftpDirectory = null;
     programTitle = '';
     frame = null;
     start(size);
-    meta.value++;
   }
 
   void _shutdown() {

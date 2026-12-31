@@ -151,6 +151,13 @@ impl server::Handler for TestServer {
             "leave-alt-screen" => {
                 session.data(channel, b"\x1b[?1049lshell resumed\r\n$ ".to_vec())?;
             }
+            "nested-shell" => {
+                session.data(channel, b"\r\ntester@example.com:/srv$ ".to_vec())?;
+            }
+            "show-directory" => {
+                session.data(channel, b"\r\n\x1b]7;file://example.com/docs%20".to_vec())?;
+                session.data(channel, b"archive\x1b\\directory reported\r\n$ ".to_vec())?;
+            }
             command if command.contains("printf cterm-read-only") => {
                 let (token, _) = command
                     .strip_prefix("printf '\\033]777;cterm;begin;")
@@ -337,6 +344,20 @@ fn ai_reads_use_the_existing_shell_in_native_and_manual_ssh_sessions() {
         assert_eq!(result["status"], "completed");
         assert_eq!(result["output"], "cterm-read-only");
         assert_eq!(result["exitCode"], 0);
+
+        client.type_line("nested-shell");
+        let prompt = "tester@example.com:/srv$ ";
+        client.wait_for(prompt.trim_end());
+        client.session.input(b"cd /var/www/sample/");
+        client.wait_for("cd /var/www/sample/");
+        let frame = client.session.frame();
+        let target = u16::try_from(prompt.len() + "cd /var/".len()).unwrap();
+        assert!(client.session.move_command_cursor(target, frame.cursor.row, false), "cursor: {:?}; native: {}; screen:\n{}", frame.cursor, client.session.ssh().is_some(), client.screen());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.session.frame().cursor.col != target {
+            assert!(Instant::now() < deadline, "SSH editing cursor did not move");
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         client.type_line("enter-alt-screen");
         client.wait_for("interactive program");
@@ -697,6 +718,7 @@ fn sftp_list_upload_download_rename_remove() {
     let remote_root = base.join("remote");
     let local = base.join("local");
     std::fs::create_dir_all(remote_root.join("docs")).unwrap();
+    std::fs::create_dir_all(remote_root.join("docs archive")).unwrap();
     std::fs::create_dir_all(local.join("folder/inner")).unwrap();
     std::fs::write(remote_root.join("hello.txt"), "你好 sftp").unwrap();
     std::fs::write(local.join("upload.bin"), vec![7u8; 600_000]).unwrap();
@@ -708,11 +730,17 @@ fn sftp_list_upload_download_rename_remove() {
     let sftp = Sftp::open(&shared).unwrap();
 
     assert_eq!(sftp.home().unwrap(), "/");
+    assert_eq!(sftp.initial_directory(client.session.ssh_directory()).unwrap(), "/");
+    client.type_line("show-directory");
+    client.wait_for("directory reported");
+    assert_eq!(sftp.initial_directory(client.session.ssh_directory()).unwrap(), "/docs archive");
+    assert_eq!(sftp.initial_directory(Some("~/docs".into())).unwrap(), "/docs");
+    assert_eq!(sftp.initial_directory(Some("/missing".into())).unwrap(), "/");
     let entries = sftp.list("/").unwrap();
     let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-    assert_eq!(names, ["docs", "hello.txt"], "目录在前");
-    assert!(entries[0].is_dir && !entries[1].is_dir);
-    assert_eq!(entries[1].size, "你好 sftp".len() as u64);
+    assert_eq!(names, ["docs", "docs archive", "hello.txt"], "目录在前");
+    assert!(entries[0].is_dir && entries[1].is_dir && !entries[2].is_dir);
+    assert_eq!(entries[2].size, "你好 sftp".len() as u64);
 
     let downloaded = local.join("hello.txt");
     sftp.download("/hello.txt", &downloaded, &|_, _| {})

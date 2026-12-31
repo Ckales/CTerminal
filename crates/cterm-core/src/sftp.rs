@@ -2,8 +2,11 @@
 //! 所有方法都是阻塞的（内部在共享的 tokio 运行时上执行），由桥接层在工作线程调用。
 
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
+use alacritty_terminal::vte::Perform;
+use regex::Regex;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +28,79 @@ pub struct SftpEntry {
 
 pub struct Sftp {
     session: SftpSession,
+}
+
+#[derive(Default)]
+pub(crate) struct DirectoryReports {
+    osc7: Option<String>,
+    title: Option<String>,
+}
+
+impl DirectoryReports {
+    pub(crate) fn directory(&self) -> Option<String> {
+        self.osc7.clone().or_else(|| self.title.clone())
+    }
+}
+
+pub(crate) struct DirectoryObserver<'a>(pub &'a Mutex<DirectoryReports>);
+
+impl Perform for DirectoryObserver<'_> {
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        match params {
+            [b"7", uri @ ..] => {
+                if let Some(path) = directory_uri(&uri.join(&b';')) {
+                    self.0.lock().unwrap().osc7 = Some(path);
+                }
+            }
+            [b"0" | b"2", title @ ..] if !title.is_empty() => {
+                let title = title.join(&b';');
+                if let Ok(title) = std::str::from_utf8(&title) {
+                    if let Some(path) = shell_directory(title) {
+                        self.0.lock().unwrap().title = Some(path.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn directory_uri(uri: &[u8]) -> Option<String> {
+    let uri = uri.strip_prefix(b"file://")?;
+    let mut path = &uri[uri.iter().position(|&byte| byte == b'/')?..];
+    let mut decoded = Vec::with_capacity(path.len());
+    while let Some((&byte, rest)) = path.split_first() {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(rest.get(..2)?).ok()?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            path = &rest[2..];
+        } else {
+            if matches!(byte, b'?' | b'#') {
+                return None;
+            }
+            decoded.push(byte);
+            path = rest;
+        }
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    (!decoded.contains('\0')).then_some(decoded)
+}
+
+/// 兼容将绝对路径或 ~ 写入 user@host: 提示符／标题的 Shell。
+fn shell_directory(text: &str) -> Option<&str> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\([^\r\n()]+\)\s*)*[\w.-]+@[\w.-]+: ?").unwrap()
+    });
+    let path = &text[PREFIX.find(text)?.end()..];
+    (path.starts_with('/') || path == "~" || path.starts_with("~/")).then_some(path)
+}
+
+pub(crate) fn prompt_directory(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim_end().strip_suffix(['$', '#', '%', '>'])?;
+    shell_directory(prompt).map(str::to_owned)
 }
 
 fn fail(action: &str, err: impl std::fmt::Display + Sync) -> String {
@@ -65,6 +141,28 @@ impl Sftp {
         RUNTIME
             .block_on(self.session.canonicalize("."))
             .map_err(|err| fail("读取主目录", err))
+    }
+
+    /// 终端路径可能位于 SFTP 根目录之外，无法访问时使用 SFTP 主目录。
+    pub fn initial_directory(&self, reported: Option<String>) -> Result<String, String> {
+        let Some(reported) = reported else {
+            return self.home();
+        };
+        let path = if let Some(relative) = reported.strip_prefix("~/") {
+            join(&self.home()?, relative)
+        } else if reported.starts_with('/') {
+            reported
+        } else {
+            return self.home();
+        };
+        if RUNTIME
+            .block_on(self.session.metadata(&path))
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            Ok(path)
+        } else {
+            self.home()
+        }
     }
 
     /// 目录在前、按名称排序；不含 . 和 ..
@@ -286,6 +384,22 @@ fn is_linked_dir(entry: &std::fs::DirEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_track_encoded_paths_and_standard_shell_titles() {
+        let directory = Mutex::new(DirectoryReports::default());
+        let mut observer = DirectoryObserver(&directory);
+        let mut parser = alacritty_terminal::vte::Parser::new();
+        parser.advance(&mut observer, b"\x1b]0;(chroot) tester@example.com: ~/log\x07");
+        assert_eq!(directory.lock().unwrap().directory().as_deref(), Some("~/log"));
+        parser.advance(&mut observer, b"\x1b]7;file://example.com/srv/a%20");
+        parser.advance(&mut observer, b"b%23%E4%B8%AD;c\x1b\\");
+        assert_eq!(directory.lock().unwrap().directory().as_deref(), Some("/srv/a b#中;c"));
+        parser.advance(&mut observer, b"\x1b]7;file:///bad%00path\x07\x1b]2;editor\x07");
+        assert_eq!(directory.lock().unwrap().directory().as_deref(), Some("/srv/a b#中;c"));
+        assert_eq!(prompt_directory("tester@example.com:/srv/a b$ ").as_deref(), Some("/srv/a b"));
+        assert_eq!(prompt_directory("tester@example.com:/srv/a b$ pwd"), None);
+    }
 
     #[test]
     fn remote_paths() {

@@ -598,8 +598,13 @@ const _english = <String, String>{
   '打开': 'Open',
   '上传文件': 'Upload files',
   '下载到“下载”文件夹': 'Download to Downloads',
+  '下载所选文件': 'Download selected files',
   '复制路径': 'Copy path',
+  '复制所选路径': 'Copy selected paths',
   '删除{kind}？': 'Delete {kind}?',
+  '删除所选的 {count} 项？': 'Delete {count} selected items?',
+  '所选文件和文件夹及其内容会被删除，无法恢复。':
+      'The selected files, folders, and their contents will be deleted. This cannot be undone.',
   '文件夹': 'folder',
   '文件': 'file',
   '「{name}」及其中的全部内容会被删除，无法恢复。':

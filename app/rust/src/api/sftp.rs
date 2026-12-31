@@ -48,6 +48,11 @@ pub fn sftp_home(id: u32) -> Result<String, String> {
     client(id)?.home()
 }
 
+pub fn sftp_initial_directory(id: u32, term_id: u32) -> Result<String, String> {
+    let session = session_by_id(term_id).ok_or("会话已关闭")?;
+    client(id)?.initial_directory(session.ssh_directory())
+}
+
 pub fn sftp_list(id: u32, path: String) -> Result<Vec<SftpFileEntry>, String> {
     let entries = client(id)?.list(&path)?;
     let mut result = Vec::with_capacity(entries.len());
